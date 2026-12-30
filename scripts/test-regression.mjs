@@ -1,6 +1,9 @@
 // 报告回归测试：打包真实 Pinia store（仅 Mock services/git IPC 层），验证：
 // - P2-4：取消选择到空选区、双虚拟节点早退、Stash 消失时，过期慢 IPC Diff 响应不得回填覆盖
 // - P2-5：外部新增分支提交前插后 nextCursor 同步偏移；loadMoreLocal 自动跳过全重复空页且保持拓扑
+// - NEW-1：单次刷新新增 >2000（2500 / 3000）触发 addedTruncated 时，nextCursor 非空/null 下均不丢提交且拓扑 0 违例
+// - NEW-2：Diff / 对比 Diff 加载中 clearSelection() 立即复位 loading，且旧请求 resolve 后不回填、不卡死
+// - NEW-3：loadMoreLocal parentAlreadyLoaded 兜底重建后新提交排在父节点之前，拓扑 0 违例
 import { build } from 'esbuild'
 import { mkdtempSync, writeFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -226,5 +229,199 @@ const mkRepoInfo = (headSha, stashes = []) => ({
   assert(afterEmptyGuard > 1900, `空页连续拉取后应加载到超过 1900 个提交，实际 ${afterEmptyGuard}`)
 }
 
-console.log(JSON.stringify({ ok: true, suite: 'test:regression', groups: ['P2-4-diff-race', 'P2-5-cursor-and-empty-pages'] }))
+// 统计当前真实布局中的拓扑违例（父下标 <= 子下标 记为违例）
+function countLayoutTopoViolations(store) {
+  const idxOf = store.layout.bySha
+  let topoViolations = 0
+  for (let i = 0; i < store.layout.count; i++) {
+    const n = store.layout.nodes[i]
+    for (const p of (store.commitMap.get(n.sha)?.parents || [])) {
+      const pi = idxOf.get(p)
+      if (pi !== undefined && pi <= i) topoViolations++
+    }
+  }
+  return topoViolations
+}
+
+// ===================== 用例组 3：NEW-1 刷新新增 >2000 截断一致切片合同 =====================
+{
+  const cases = [
+    { freshN: 2500, oldLen: 5000, loadedCount: 400, cursorNull: false },
+    { freshN: 3000, oldLen: 5000, loadedCount: 400, cursorNull: false },
+    { freshN: 2500, oldLen: 300, loadedCount: 300, cursorNull: true },
+    { freshN: 3000, oldLen: 300, loadedCount: 300, cursorNull: true }
+  ]
+  const { makeStore } = await import(pathToFileURL(outFile).href + '?v=3')
+
+  for (let ci = 0; ci < cases.length; ci++) {
+    const { freshN, oldLen, loadedCount, cursorNull } = cases[ci]
+    const tag = `case3-${freshN}-${cursorNull ? 'cursorNull' : 'cursorOffset'}-${ci}`
+    const oldOrder = Array.from({ length: oldLen }, (_, i) => mkCommit(i, i + 1 < oldLen ? i + 1 : null))
+    const loaded0 = oldOrder.slice(0, loadedCount)
+    // 分支链：fresh[0] 为链顶（最新子提交），fresh[k] 的父为 fresh[k+1]，链尾父为 oldOrder[0]（已加载旧提交）
+    const fresh = Array.from({ length: freshN }, (_, k) => ({
+      sha: shaOf(100000 + k),
+      parents: [k + 1 < freshN ? shaOf(100000 + k + 1) : oldOrder[0].sha],
+      author: 't',
+      time: 2000000000 - k * 5,
+      subject: `fresh ${k}`
+    }))
+    const fullOrder = [...fresh, ...oldOrder]
+    const expectedHeadLimit = Math.min(50000, Math.max(400, loadedCount + freshN))
+
+    globalThis.__git = {
+      openLocalRepository: async () => [mkRepoInfo(loaded0[0].sha), {
+        commits: loaded0,
+        nextCursor: cursorNull ? null : String(loadedCount),
+        hasMore: !cursorNull
+      }],
+      fetchWorktreeOverview: async () => ({ hasChanges: false, staged: 0, unstaged: 0, untracked: 0, untrackedPaths: [], truncated: false }),
+      stopRepositoryWatch: async () => {},
+      listUndoStack: async () => [],
+      refreshRepository: async (_p, loadedShas) => {
+        const headLimit = Math.min(50000, Math.max(400, loadedShas.length + freshN))
+        const pageCommits = fullOrder.slice(0, headLimit)
+        const hasMore = headLimit < fullOrder.length
+        return {
+          info: mkRepoInfo(fresh[0].sha),
+          added: fresh.slice(0, 2000),
+          addedTotal: freshN,
+          headPage: {
+            commits: pageCommits,
+            nextCursor: hasMore ? String(headLimit) : null,
+            hasMore
+          },
+          totalCount: fullOrder.length,
+          historyRewritten: false,
+          addedTruncated: true
+        }
+      },
+      fetchGraphPage: async (_p, cursor, limit) => {
+        const start = Number(cursor)
+        const slice = fullOrder.slice(start, start + limit)
+        return {
+          commits: slice,
+          nextCursor: start + slice.length < fullOrder.length ? String(start + slice.length) : null,
+          hasMore: start + slice.length < fullOrder.length
+        }
+      },
+      fetchCommitDiff: async () => emptyDiff('ok'),
+      compareCommits: async () => emptyDiff('cmp'),
+      analyzeDivergence: async () => { throw new Error('not expected in group 3') }
+    }
+
+    const store = await makeStore()
+    await store.openRepo('E:/mock-repo')
+    await store.performRefresh(false)
+
+    assert(store.totalLoaded === expectedHeadLimit, `${tag} 刷新后 totalLoaded 应等于一致切片长度 ${expectedHeadLimit}，实际 ${store.totalLoaded}`)
+    assert(store.nextCursor === (expectedHeadLimit < fullOrder.length ? String(expectedHeadLimit) : null), `${tag} nextCursor 必须直接采用 headPage.nextCursor，实际 ${store.nextCursor}`)
+    assert(countLayoutTopoViolations(store) === 0, `${tag} 刷新重建后拓扑违例必须为 0`)
+
+    let guard = 0
+    while (store.hasMore && guard++ < 200) {
+      await store.loadMoreLocal()
+    }
+    assert(!store.hasMore, `${tag} 连续翻页后 hasMore 应收敛为 false（guard=${guard}）`)
+
+    const realShas = store.commits.filter(c => !c.virtual).map(c => c.sha)
+    const realSet = new Set(realShas)
+    assert(realShas.length === realSet.size, `${tag} 已加载真实提交不得重复`)
+    assert(realShas.length === fullOrder.length, `${tag} 最终应加载全部 ${fullOrder.length} 条提交，实际 ${realShas.length}`)
+    const missingFreshCount = fresh.filter(c => !realSet.has(c.sha)).length
+    assert(missingFreshCount === 0, `${tag} 缺失新提交数必须为 0，实际 missingFreshCount=${missingFreshCount}`)
+    assert(countLayoutTopoViolations(store) === 0, `${tag} 全部翻页完成后拓扑违例必须为 0`)
+  }
+}
+
+// ===================== 用例组 4：NEW-2 clearSelection 立即复位 Diff / Compare loading =====================
+{
+  const pendingDiff = new Map()
+  let pendingCompare = null
+  const c0 = mkCommit(0, 1), c1 = mkCommit(1, 2), c2 = mkCommit(2, null)
+  globalThis.__git = {
+    openLocalRepository: async () => [mkRepoInfo(c0.sha), { commits: [c0, c1, c2], nextCursor: null, hasMore: false }],
+    fetchWorktreeOverview: async () => ({ hasChanges: false, staged: 0, unstaged: 0, untracked: 0, untrackedPaths: [] }),
+    fetchCommitDiff: (_p, sha) => new Promise(res => pendingDiff.set(sha, res)),
+    compareCommits: () => new Promise(res => { pendingCompare = res }),
+    analyzeDivergence: async () => { throw new Error('skip divergence in group 4') },
+    fetchCommitDetail: async () => ({ sha: c0.sha, parents: [], author: '', email: '', time: 1, message: 'm', files: [] }),
+    stopRepositoryWatch: async () => {},
+    listUndoStack: async () => []
+  }
+  const { makeStore } = await import(pathToFileURL(outFile).href + '?v=4')
+  const store = await makeStore()
+  await store.openRepo('E:/mock-repo')
+
+  // 4a. 单提交 Diff 加载中清空选区
+  store.selectSingle(c0.sha)
+  assert(store.activeDiffLoading === true, 'case4a selectSingle 后 activeDiffLoading 应为 true')
+  store.clearSelection()
+  assert(store.activeDiffLoading === false, 'case4a clearSelection 后 activeDiffLoading 必须立即为 false')
+  pendingDiff.get(c0.sha)({ ...emptyDiff('STALE-AFTER-CLEAR') })
+  await new Promise(r => setTimeout(r, 20))
+  assert(store.activeDiffLoading === false && store.activeDiff === null, 'case4a 旧请求完成后不得回填或改变 loading')
+
+  // 4b. 双提交对比 Diff 加载中清空选区
+  store.toggleSelect(c0.sha)
+  store.toggleSelect(c1.sha)
+  assert(store.compareDiffLoading === true, 'case4b 双选后 compareDiffLoading 应为 true')
+  store.clearSelection()
+  assert(store.compareDiffLoading === false && store.activeDiffLoading === false, 'case4b clearSelection 后两个 loading 都必须为 false')
+  pendingCompare({ ...emptyDiff('STALE-CMP') })
+  await new Promise(r => setTimeout(r, 20))
+  assert(store.compareDiffLoading === false && store.compareDiff === null, 'case4b 旧对比请求完成后不得回填')
+
+  // 4c. 清空后重新选中，新 Diff 仍能正常加载并复位 loading（确保没有卡死在后续选区）
+  store.selectSingle(c2.sha)
+  assert(store.activeDiffLoading === true, 'case4c 重新选中后应进入加载态')
+  pendingDiff.get(c2.sha)({ ...emptyDiff('FRESH-AFTER-CLEAR') })
+  await new Promise(r => setTimeout(r, 20))
+  assert(store.activeDiffLoading === false && store.activeDiff?.headLabel === 'FRESH-AFTER-CLEAR', 'case4c 新请求正常回填并结束加载')
+}
+
+// ===================== 用例组 5：NEW-3 loadMoreLocal parentAlreadyLoaded 兜底拓扑 =====================
+{
+  // 旧链 600 条已加载 400 条；游标页返回一个父为已加载 oldOrder[100] 的新提交 C（及其子提交 C2）
+  const oldOrder = Array.from({ length: 600 }, (_, i) => mkCommit(i, i + 1 < 600 ? i + 1 : null))
+  const loaded0 = oldOrder.slice(0, 400)
+  const cNewSha = shaOf(9000)
+  const cChildSha = shaOf(9001)
+  const cNew = { sha: cNewSha, parents: [oldOrder[100].sha], author: 't', time: 1900000001, subject: 'branch child of old100' }
+  const cChild = { sha: cChildSha, parents: [cNewSha], author: 't', time: 1900000002, subject: 'child of cNew' }
+  const pageCommits = [cChild, cNew] // 后端按子先父后返回
+
+  globalThis.__git = {
+    openLocalRepository: async () => [mkRepoInfo(loaded0[0].sha), { commits: loaded0, nextCursor: '400', hasMore: true }],
+    fetchWorktreeOverview: async () => ({ hasChanges: false, staged: 0, unstaged: 0, untracked: 0, untrackedPaths: [] }),
+    stopRepositoryWatch: async () => {},
+    listUndoStack: async () => [],
+    fetchGraphPage: async (_p, cursor, limit) => {
+      assert(cursor === '400', `case5 游标应为 400，实际 ${cursor}`)
+      return { commits: pageCommits, nextCursor: '401', hasMore: false }
+    }
+  }
+  const { makeStore } = await import(pathToFileURL(outFile).href + '?v=5')
+  const store = await makeStore()
+  await store.openRepo('E:/mock-repo')
+  await store.loadMoreLocal()
+
+  assert(store.commitMap.has(cNewSha) && store.commitMap.has(cChildSha), 'case5 新提交与其子提交都应被加载')
+  const childIdx = store.layout.bySha.get(cNewSha)
+  const parentIdx = store.layout.bySha.get(oldOrder[100].sha)
+  assert(childIdx < parentIdx, `case5 子提交下标(${childIdx})必须小于父提交下标(${parentIdx})`)
+  assert(countLayoutTopoViolations(store) === 0, `case5 兜底重建后拓扑违例必须为 0，实际 ${countLayoutTopoViolations(store)}`)
+}
+
+console.log(JSON.stringify({
+  ok: true,
+  suite: 'test:regression',
+  groups: [
+    'P2-4-diff-race',
+    'P2-5-cursor-and-empty-pages',
+    'NEW-1-refresh-added-truncated-contract',
+    'NEW-2-clear-selection-loading-reset',
+    'NEW-3-loadmore-topology-guard'
+  ]
+}))
 rmSync(tmp, { recursive: true, force: true })

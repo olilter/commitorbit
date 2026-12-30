@@ -46,8 +46,13 @@
           <button class="tb-btn" :disabled="store.syncing" @click="store.performRefresh(false)">
             {{ store.syncing ? '同步中…' : '立即同步' }}
           </button>
-          <button v-if="store.worktree?.hasChanges" class="tb-btn wt-btn" title="聚焦并查看未提交工作区行级 Diff" @click="openWorktreeNode">
-            未提交改动 ({{ (store.worktree.staged + store.worktree.unstaged + store.worktree.untracked) }})
+          <button
+            v-if="store.worktree?.hasChanges"
+            class="tb-btn wt-btn"
+            :title="store.worktree.truncated ? '工作区状态输出超过 4MiB 已截断，数量仅为部分统计；点击聚焦并查看未提交 Diff' : '聚焦并查看未提交工作区行级 Diff'"
+            @click="openWorktreeNode"
+          >
+            未提交改动 ({{ store.worktree.truncated ? '≥' : '' }}{{ store.worktree.staged + store.worktree.unstaged + store.worktree.untracked }}{{ store.worktree.truncated ? ' · 已截断' : '' }})
           </button>
           <div ref="branchWrapRef" class="branch-menu-wrap">
             <button
@@ -209,6 +214,9 @@
             <div class="msg-box">工作区未提交改动（虚拟节点）</div>
             <div class="meta-line">
               已暂存 {{ store.worktree?.staged ?? 0 }} · 未暂存 {{ store.worktree?.unstaged ?? 0 }} · 未跟踪 {{ store.worktree?.untracked ?? 0 }}
+            </div>
+            <div v-if="store.worktree?.truncated" class="meta-line" style="color:#fbbf24">
+              状态输出超过 4MiB 已截断，以上仅为部分统计，行级 Diff 与合并判断不受影响。
             </div>
             <div class="seg-group diff-scope-group">
               <button class="seg-btn" :class="{ on: store.worktreeScope === 'all' }" @click="store.setWorktreeScope('all')">全部 (vs HEAD)</button>

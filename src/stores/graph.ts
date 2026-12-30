@@ -27,7 +27,8 @@ import {
   WORKTREE_SHA,
   buildLaneHints,
   composeDisplayCommits,
-  isVirtualSha
+  isVirtualSha,
+  orderCommitsTopologically
 } from '../core/refresh'
 import { generateBenchmark } from '../core/benchmark'
 import {
@@ -425,6 +426,9 @@ export const useGraphStore = defineStore('graph', () => {
     compareDiff.value = null
     activeDiffError.value = ''
     compareDiffError.value = ''
+    // NEW-2：先递增序号再复位 loading，旧请求的 finally 因 token 失效跳过复位也不会卡住加载态
+    activeDiffLoading.value = false
+    compareDiffLoading.value = false
     diffSeq++
     compareSeq++
     syncLinks()
@@ -709,6 +713,10 @@ export const useGraphStore = defineStore('graph', () => {
       compareDiff.value = null
       activeDiffError.value = ''
       compareDiffError.value = ''
+      activeDiffLoading.value = false
+      compareDiffLoading.value = false
+      diffSeq++
+      compareSeq++
       worktreeScope.value = 'all'
       compareThreeDot.value = false
       precheckResults.value = []
@@ -792,6 +800,25 @@ export const useGraphStore = defineStore('graph', () => {
         selectedShas.value = selectedShas.value.filter(s => isVirtualSha(s) || commitMap.has(s))
         void refreshSelectionDiffs()
         lastSyncText.value = `检测到历史改写，已恢复 ${nextReal.length} 个已加载提交并安全重排`
+      } else if (res.addedTruncated) {
+        // NEW-1：新增超过后端单次上限（2000）时，res.added 只是截断后的部分差集，
+        // 绝不能用 freshAdded.length 偏移游标（会跳过未下发的第 2001+ 条新提交），也不能在 nextCursor=null 时维持 hasMore=false。
+        // 后端在 added_truncated 时已把 headPage 提升为覆盖「已加载旧集 + 全部新增」的一致前缀切片，
+        // 因此直接以 headPage.commits 与 headPage.nextCursor/hasMore 替换重建，后续翻页从同一游标连续拉取，既不丢提交也保持拓扑。
+        const nextReal = res.headPage.commits
+        commitMap.clear()
+        for (const c of nextReal) commitMap.set(c.sha, c)
+        nextCursor.value = res.headPage.nextCursor
+        hasMore.value = res.headPage.hasMore
+        rebuildLocalPreserving(nextReal, true)
+        const prevSel = selectedShas.value.join('|')
+        selectedShas.value = selectedShas.value.filter(s => isVirtualSha(s) || commitMap.has(s))
+        if (selectedShas.value.join('|') !== prevSel || selectedShas.value[0] === WORKTREE_SHA) {
+          void refreshSelectionDiffs()
+        }
+        if (fromWatch) autoSyncCount.value += 1
+        const addedTotal = res.addedTotal ?? res.added.length
+        lastSyncText.value = `新增提交较多（共 ${addedTotal} 个新提交），已同步最新一致切片 ${nextReal.length} 条，其余可向左滚动继续加载`
       } else {
         const seen = new Set(realOld.map(c => c.sha))
         const freshAdded: CompactCommit[] = []
@@ -838,9 +865,7 @@ export const useGraphStore = defineStore('graph', () => {
           bump()
         }
 
-        if (res.addedTruncated) {
-          lastSyncText.value = `新增提交较多，本次已先显示前 ${freshAdded.length} 条，其余可向左滚动继续加载`
-        } else if (fromWatch) {
+        if (fromWatch) {
           if (freshAdded.length > 0 || prevRefSig !== newRefSig) {
             autoSyncCount.value += 1
             lastSyncText.value = freshAdded.length > 0
@@ -903,7 +928,8 @@ export const useGraphStore = defineStore('graph', () => {
       const realOld = commits.value.filter(c => !c.virtual)
       const nextReal = [...realOld, ...newCommits]
 
-      // 拓扑保护：若新切片引用了已加载的早期父节点（offset 漂移兜底场景），走保位置重建而非尾部 appendLayout
+      // 拓扑保护：若新切片引用了已加载的早期父节点（offset 漂移兜底场景），
+      // 必须先做稳定拓扑排序让新提交排到其已加载父节点之前，再保位置重建，不能直接拼到尾部（NEW-3）。
       const parentAlreadyLoaded = newCommits.some(c => c.parents.some(p => {
         const pi = layout.value?.bySha.get(p)
         return pi !== undefined && pi < layout.value!.count
@@ -911,7 +937,8 @@ export const useGraphStore = defineStore('graph', () => {
 
       for (const c of newCommits) commitMap.set(c.sha, c)
       if (parentAlreadyLoaded) {
-        rebuildLocalPreserving(nextReal, true)
+        const orderedReal = orderCommitsTopologically(nextReal)
+        rebuildLocalPreserving(orderedReal, true)
       } else if (newCommits.length > 0) {
         // 已有节点位置严格不变，仅向尾部 appendLayout 追加更早历史切片
         appendLayout(layout.value, newCommits, refs.value, defaultBranch.value)

@@ -98,6 +98,8 @@ export interface WorktreeOverview {
   unstaged: number
   untracked: number
   untrackedPaths: string[]
+  /** status 输出超过 4MiB 被截断：此时各计数仅为已统计部分的下限，UI 需提示「已截断」 */
+  truncated?: boolean
 }
 
 export interface MergePreview {
@@ -119,6 +121,8 @@ export interface RefreshResult {
   totalCount: number
   historyRewritten: boolean
   addedTruncated?: boolean
+  /** 截断前真实新增提交总数（added 数组上限 2000）；截断时前端须用 headPage 一致切片重建游标 */
+  addedTotal?: number
 }
 
 export interface RepoChangedPayload {

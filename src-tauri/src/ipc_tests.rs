@@ -144,6 +144,7 @@ fn ipc_commands_and_git_watch_event_end_to_end() {
     let wt = invoke("get_worktree_overview", json!({ "path": repo_path })).expect("worktree overview");
     assert_eq!(wt["hasChanges"].as_bool(), Some(true));
     assert_eq!(wt["unstaged"].as_u64(), Some(1));
+    assert_eq!(wt["truncated"].as_bool(), Some(false));
     let wtd = invoke("get_worktree_diff", json!({ "path": repo_path, "scope": "unstaged" })).expect("worktree diff");
     assert!(wtd["files"][0]["patch"].as_str().unwrap().contains("+fn a() { println!(\"wt\"); }"));
 
@@ -208,6 +209,7 @@ fn ipc_commands_and_git_watch_event_end_to_end() {
     assert_eq!(refreshed["historyRewritten"].as_bool(), Some(false));
     let added = refreshed["added"].as_array().unwrap();
     assert_eq!(added.len(), 1, "外部提交 clean-add 后新增 1 个提交");
+    assert_eq!(refreshed["addedTotal"].as_u64(), Some(1));
     assert!(refreshed["totalCount"].as_u64().unwrap() >= 4);
 
     // 7) M3 写命令：未 open 仓库路径拒绝执行；已打开仓库 camelCase 参数序列化正常

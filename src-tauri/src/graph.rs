@@ -93,6 +93,8 @@ pub struct RefreshResult {
     pub history_rewritten: bool,
     /// 单次刷新新增提交超过上限（2000）被截断时为 true，剩余提交可继续翻页加载
     pub added_truncated: bool,
+    /// 截断前真实新增提交总数（truncate 之前的 added 长度），供前端文案与合同核验
+    pub added_total: usize,
 }
 
 #[derive(Clone)]
@@ -490,6 +492,74 @@ pub async fn get_graph_page(
 const MAX_REFRESH_ADDED: usize = 2000;
 const MAX_LOADED_SHAS_FOR_REWRITE: usize = 50_000;
 
+fn refresh_repository_inner(
+    canonical: &str,
+    loaded_shas: Option<Vec<String>>,
+    sessions_arc: &Arc<Mutex<SessionMap>>,
+) -> Result<(RefreshResult, String), String> {
+    let new_session = open_and_load(canonical)?;
+    let loaded = loaded_shas.unwrap_or_default();
+
+    let (mut added_cached, history_rewritten) = {
+        let map = sessions_arc.lock().map_err(|_| "内部锁错误")?;
+        if let Some(old) = map.get(canonical) {
+            let old_set: HashSet<&str> = old.order.iter().map(|c| c.sha.as_str()).collect();
+            let mut added = Vec::new();
+            for c in &new_session.order {
+                if !old_set.contains(c.sha.as_str()) {
+                    added.push(c.clone());
+                }
+            }
+            let new_set: HashSet<&str> = new_session.order.iter().map(|c| c.sha.as_str()).collect();
+            let rewritten = loaded.iter().any(|s| !new_set.contains(s.as_str()));
+            (added, rewritten)
+        } else {
+            let all = new_session.order.clone();
+            (all, false)
+        }
+    };
+
+    // added_total 记录截断前真实新增总数；added 数组本身上限 2000，其余通过一致前缀 headPage 与分页游标连续下发
+    let added_total = added_cached.len();
+    let added_truncated = added_total > MAX_REFRESH_ADDED;
+    if added_truncated {
+        added_cached.truncate(MAX_REFRESH_ADDED);
+    }
+
+    // 锁外解码新增提交与首屏历史切片，不在持有 sessions Mutex 时执行 gix 解码
+    let added = decode_commits(canonical, &added_cached)?;
+    let head_limit = if added_truncated {
+        // NEW-1：覆盖「已加载旧集 + 全部新增」的一致前缀切片（受 5 万上限保护），前端以 headPage.nextCursor 续拉，绝不丢中间提交
+        loaded.len().saturating_add(added_total).clamp(400, MAX_LOADED_SHAS_FOR_REWRITE)
+    } else if history_rewritten {
+        // 历史改写恢复已加载数量的历史切片（不封顶 2000，避免把已加载几万条静默裁成 2000）
+        loaded.len().clamp(400, MAX_LOADED_SHAS_FOR_REWRITE)
+    } else {
+        loaded.len().clamp(400, MAX_REFRESH_ADDED)
+    };
+    let head_page = build_page(canonical, 0, head_limit, &new_session)?;
+    let total_count = new_session.order.len();
+    let info = new_session.info.clone();
+    let git_dir = info.git_dir.clone();
+
+    {
+        let mut map = sessions_arc.lock().map_err(|_| "内部锁错误")?;
+        map.insert(canonical.to_string(), new_session);
+    }
+    Ok((
+        RefreshResult {
+            info,
+            added,
+            head_page,
+            total_count,
+            history_rewritten,
+            added_truncated,
+            added_total,
+        },
+        git_dir,
+    ))
+}
+
 #[tauri::command]
 pub async fn refresh_repository<R: tauri::Runtime>(
     app: AppHandle<R>,
@@ -502,62 +572,7 @@ pub async fn refresh_repository<R: tauri::Runtime>(
     let sessions_arc = state.sessions.clone();
     let canonical_clone = canonical.clone();
     let (result, git_dir) = tauri::async_runtime::spawn_blocking(move || {
-        let new_session = open_and_load(&canonical_clone)?;
-        let loaded = loaded_shas.unwrap_or_default();
-
-        let (mut added_cached, history_rewritten) = {
-            let map = sessions_arc.lock().map_err(|_| "内部锁错误")?;
-            if let Some(old) = map.get(&canonical_clone) {
-                let old_set: HashSet<&str> = old.order.iter().map(|c| c.sha.as_str()).collect();
-                let mut added = Vec::new();
-                for c in &new_session.order {
-                    if !old_set.contains(c.sha.as_str()) {
-                        added.push(c.clone());
-                    }
-                }
-                let new_set: HashSet<&str> = new_session.order.iter().map(|c| c.sha.as_str()).collect();
-                let rewritten = loaded.iter().any(|s| !new_set.contains(s.as_str()));
-                (added, rewritten)
-            } else {
-                let all = new_session.order.clone();
-                (all, false)
-            }
-        };
-
-        // 新分支/批量 fetch 一次带入大量提交时限制单次返回条数，其余由前端分页拉取
-        let added_truncated = added_cached.len() > MAX_REFRESH_ADDED;
-        if added_truncated {
-            added_cached.truncate(MAX_REFRESH_ADDED);
-        }
-
-        // 锁外解码新增提交与首屏历史切片，不在持有 sessions Mutex 时执行 gix 解码
-        let added = decode_commits(&canonical_clone, &added_cached)?;
-        let head_limit = if history_rewritten {
-            // 历史改写恢复已加载数量的历史切片（不封顶 2000，避免把已加载几万条静默裁成 2000）
-            loaded.len().min(MAX_LOADED_SHAS_FOR_REWRITE).max(400)
-        } else {
-            loaded.len().min(MAX_REFRESH_ADDED).max(400)
-        };
-        let head_page = build_page(&canonical_clone, 0, head_limit, &new_session)?;
-        let total_count = new_session.order.len();
-        let info = new_session.info.clone();
-        let git_dir = info.git_dir.clone();
-
-        {
-            let mut map = sessions_arc.lock().map_err(|_| "内部锁错误")?;
-            map.insert(canonical_clone.clone(), new_session);
-        }
-        Ok::<_, String>((
-            RefreshResult {
-                info,
-                added,
-                head_page,
-                total_count,
-                history_rewritten,
-                added_truncated,
-            },
-            git_dir,
-        ))
+        refresh_repository_inner(&canonical_clone, loaded_shas, &sessions_arc)
     })
     .await
     .map_err(|e| format!("后台任务失败: {e}"))??;
@@ -814,5 +829,130 @@ mod tests {
         assert_eq!(added[0].parents, vec![base_sha.clone()]);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn refresh_added_truncated_returns_consistent_head_page_and_added_total() {
+        use std::io::Write;
+        use std::process::Stdio;
+
+        let tr = make_temp_repo("graph-refresh-trunc");
+        let p = tr.path.to_string_lossy().to_string();
+        let canonical = AppState::canonical_key(&p).unwrap();
+
+        // 旧会话（未刷新前已打开仓库的状态）
+        let s_old = open_and_load(&p).unwrap();
+        let old_tip = s_old.info.head_sha.clone().unwrap();
+        let old_all_shas: Vec<String> = s_old.order.iter().map(|c| c.sha.clone()).collect();
+        let old_partial_shas: Vec<String> = old_all_shas.iter().take(1).cloned().collect();
+
+        let run_git_stdin = |args: &[&str], input: &[u8]| {
+            let mut cmd = Command::new("git");
+            cmd.current_dir(&tr.path)
+                .args(args)
+                .env("LC_ALL", "C")
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            #[cfg(target_os = "windows")]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x0800_0000);
+            }
+            let mut child = cmd.spawn().unwrap();
+            child.stdin.take().unwrap().write_all(input).unwrap();
+            let out = child.wait_with_output().unwrap();
+            assert!(out.status.success(), "git {:?}: {}", args, String::from_utf8_lossy(&out.stderr));
+        };
+
+        // 用 fast-import 一次构造 3000 个新提交到独立分支 refs/heads/bulk（不改动工作区文件，秒级完成）
+        const FRESH_N: usize = 3000;
+        let mut stream = String::new();
+        for k in 0..FRESH_N {
+            let msg = format!("bulk commit {k}\n");
+            stream.push_str(&format!(
+                "commit refs/heads/bulk\nmark :{}\ncommitter T <t@t> {} +0000\ndata {}\n{msg}",
+                k + 1,
+                2_000_000_000i64 + k as i64, // 时间戳明确新于旧提交，确保 DateOrder 稳定
+                msg.len()
+            ));
+            if k == 0 {
+                stream.push_str(&format!("from {old_tip}\n\n"));
+            } else {
+                stream.push_str(&format!("from :{k}\n\n"));
+            }
+        }
+        stream.push_str("done\n");
+        run_git_stdin(&["fast-import", "--quiet"], stream.as_bytes());
+        let bulk_tip = git_ok(&tr.path, &["rev-parse", "refs/heads/bulk"]);
+
+        let sessions: Arc<Mutex<SessionMap>> = Arc::new(Mutex::new(HashMap::new()));
+        // 用真正的旧会话覆盖（不含 bulk 分支提交）
+        sessions.lock().unwrap().insert(canonical.clone(), RepoSession {
+            info: s_old.info.clone(),
+            order: s_old.order.clone(),
+        });
+
+        // 场景 A：旧历史未全部加载（loadedShas 仅部分提交，对应前端 nextCursor 非空），新增 3000 > 2000 触发 addedTruncated
+        let (res_a, _) = refresh_repository_inner(&canonical, Some(old_partial_shas.clone()), &sessions).unwrap();
+        assert!(res_a.added_truncated && !res_a.history_rewritten);
+        assert_eq!(res_a.added_total, FRESH_N, "addedTotal 必须是截断前真实新增数");
+        assert_eq!(res_a.added.len(), MAX_REFRESH_ADDED, "added 数组仍限制在 2000 条");
+        assert_eq!(res_a.head_page.commits.len(), old_partial_shas.len() + FRESH_N);
+        assert_eq!(
+            res_a.head_page.next_cursor.as_deref(),
+            Some(res_a.head_page.commits.len().to_string().as_str())
+        );
+        assert!(res_a.head_page.has_more, "旧历史还有未加载部分，hasMore 必须保持 true");
+
+        // 从 headPage 游标继续翻页直到结束：必须拼出完整且无重复的全集，3000 个新提交一个不少
+        let mut seen = HashSet::new();
+        for c in &res_a.head_page.commits {
+            assert!(seen.insert(c.sha.clone()), "headPage 内不得有重复 SHA");
+        }
+        let mut cursor = res_a.head_page.next_cursor.clone();
+        let mut more = res_a.head_page.has_more;
+        while more {
+            let page = get_graph_page_inner(&canonical, cursor.as_deref(), Some(500), &sessions).unwrap();
+            for c in &page.commits {
+                assert!(seen.insert(c.sha.clone()), "翻页切片不得与已加载重叠: {}", c.sha);
+            }
+            more = page.has_more;
+            cursor = page.next_cursor;
+        }
+        assert_eq!(seen.len(), res_a.total_count, "拼接后已加载数必须等于后端 totalCount（零丢失）");
+        for c in &s_old.order {
+            assert!(seen.contains(&c.sha), "旧提交不得丢失");
+        }
+
+        // 验证后端新会话 order 本身严格拓扑（父下标 > 子下标）
+        {
+            let map = sessions.lock().unwrap();
+            let cur = map.get(&canonical).unwrap();
+            let mut pos = HashMap::new();
+            for (i, c) in cur.order.iter().enumerate() { pos.insert(c.sha.as_str(), i); }
+            for (i, c) in cur.order.iter().enumerate() {
+                for par in &c.parents {
+                    if let Some(&pi) = pos.get(par.as_str()) { assert!(pi > i, "父下标必须大于子下标"); }
+                }
+            }
+        }
+
+        // 场景 B：先删 bulk ref 回到旧历史，恢复旧会话后重新挂上 bulk ref，模拟旧历史已全部加载（nextCursor=null / hasMore=false）
+        run_git_stdin(&["update-ref", "-d", "refs/heads/bulk"], b"");
+        let s_old_again = open_and_load(&p).unwrap();
+        assert_eq!(s_old_again.order.len(), old_all_shas.len());
+        sessions.lock().unwrap().insert(canonical.clone(), s_old_again);
+        run_git_stdin(&["update-ref", "refs/heads/bulk", &bulk_tip], b"");
+
+        let (res_b, _) = refresh_repository_inner(&canonical, Some(old_all_shas.clone()), &sessions).unwrap();
+        assert!(res_b.added_truncated && !res_b.history_rewritten);
+        assert_eq!(res_b.added_total, FRESH_N);
+        assert_eq!(res_b.head_page.commits.len(), old_all_shas.len() + FRESH_N, "全部旧历史已加载时须一次覆盖全部新提交");
+        assert_eq!(res_b.head_page.next_cursor, None);
+        assert!(!res_b.head_page.has_more, "全部加载完毕后 hasMore 必须为 false");
+        let b_shas: HashSet<&str> = res_b.head_page.commits.iter().map(|c| c.sha.as_str()).collect();
+        assert_eq!(b_shas.len(), old_all_shas.len() + FRESH_N, "headPage 无重复提交");
     }
 }

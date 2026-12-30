@@ -1068,7 +1068,7 @@ pub(crate) mod tests {
         let err = switch_branch_inner(&st, &p, "main", false).unwrap_err();
         assert_eq!(err.code, "WORKTREE_DIRTY_CONFLICT", "err = {err:?}");
         assert!(err.files.iter().any(|f| f == "shared.txt"), "files = {:?}", err.files);
-        assert_eq!(err.message.contains("stash"), true);
+        assert!(err.message.contains("stash"));
         assert_eq!(fs::read_to_string(tr.path.join("shared.txt")).unwrap(), "dirty-local-edit\nkeep\n");
         assert_eq!(git_ok(&tr.path, &["rev-parse", "--abbrev-ref", "HEAD"]), "dev");
 

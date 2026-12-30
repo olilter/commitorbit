@@ -1,6 +1,7 @@
 //! M4 纯本地确定性归因算法（只读，不联网、不调用 LLM、不修改仓库任何引用或工作区）：
 //! - M4-A `analyze_divergence`：merge-base + 两侧独有提交统计与列表（SHA 列表上限 5000 保护）
 //! - M4-B `get_file_conflict_sides`：单文件相对 merge-base 的两侧 patch（target 侧 / source 侧），供前端区间重叠算法消费
+//!
 //! 子进程安全复用 ops.rs：stdin null、GIT_TERMINAL_PROMPT=0、隐藏窗口、超时 kill、双线程排空管道防死锁。
 
 use serde::Serialize;

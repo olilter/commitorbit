@@ -75,6 +75,8 @@ pub struct WorktreeOverview {
     pub unstaged: usize,
     pub untracked: usize,
     pub untracked_paths: Vec<String>,
+    /// status 输出超过 4MiB 被截断时为 true：计数仅为部分统计，前端提示「已截断」而非静默少列
+    pub truncated: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -555,6 +557,8 @@ pub fn commit_numstat_map(repo_path: &str, sha: &str) -> HashMap<String, (i64, i
         "--numstat".into(),
         "-z".into(),
         "--no-ext-diff".into(),
+        // R-3：显式 -M 覆盖用户 diff.renames=false 配置，保证详情增删行数与 get_commit_diff 口径恒定
+        "-M".into(),
         base,
         sha.into(),
         "--".into(),
@@ -598,7 +602,14 @@ pub fn compare_commits_inner(
     if three_dot {
         let mb_out = run_git_small(repo_path, &["merge-base", &resolved_base, &head_sha])?;
         if mb_out.code != 0 {
-            return Err(format!("两点提交没有共同祖先，无法做三点对比: {}", mb_out.stderr));
+            // merge-base 仅退出码 1 表示无共同祖先；128（对象损坏/读取失败等）必须如实报错，不能误报为「没有共同祖先」
+            if mb_out.code == 1 {
+                return Err("两点提交没有共同祖先，无法做三点对比".to_string());
+            }
+            return Err(format!(
+                "计算共同祖先 (merge-base) 失败 (exit {})：{}",
+                mb_out.code, mb_out.stderr
+            ));
         }
         let mb_sha = String::from_utf8_lossy(&mb_out.stdout).trim().to_string();
         if mb_sha.len() != 40 {
@@ -676,6 +687,7 @@ pub fn worktree_overview_inner(repo_path: &str) -> Result<WorktreeOverview, Stri
         unstaged,
         untracked,
         untracked_paths,
+        truncated: out.capped,
     })
 }
 
@@ -1022,6 +1034,87 @@ mod tests {
         assert_eq!(d.files[0].additions, 3);
         assert_eq!(d.files[0].deletions, 3);
         assert_ne!(base_sha.len(), 0);
+        assert!(!worktree_overview_inner(&p).unwrap().truncated, "小工作区 status 不应标记 truncated");
+    }
+
+    #[test]
+    fn commit_numstat_map_keeps_rename_consistency_when_config_disables_renames() {
+        let tr = make_repo();
+        let dir = &tr.path;
+        let p = dir.to_string_lossy().to_string();
+
+        let lines: String = (1..=100).map(|i| format!("line {i}\n")).collect();
+        fs::write(dir.join("many.txt"), &lines).unwrap();
+        git(dir, &["add", "many.txt"]);
+        git(dir, &["commit", "-qm", "add many.txt"]);
+
+        git(dir, &["mv", "many.txt", "moved.txt"]);
+        let mut edited: Vec<String> = lines.lines().map(|s| s.to_string()).collect();
+        edited[10] = "line 11 changed".to_string();
+        edited[50] = "line 51 changed".to_string();
+        fs::write(dir.join("moved.txt"), format!("{}\n", edited.join("\n"))).unwrap();
+        git(dir, &["add", "-A"]);
+        // 用户关闭 rename 检测时，详情 numstat 仍须与显式 -M 的 get_commit_diff 保持一致
+        git(dir, &["config", "diff.renames", "false"]);
+        git(dir, &["commit", "-qm", "rename with small edits"]);
+        let sha = git_out(dir, &["rev-parse", "HEAD"]);
+        let sha = String::from_utf8(sha.stdout).unwrap().trim().to_string();
+
+        let map = commit_numstat_map(&p, &sha);
+        let numstat_entry = map.get("moved.txt").copied().expect("moved.txt in numstat map");
+        assert!(numstat_entry.0 <= 4 && numstat_entry.1 <= 4, "rename 不应退化为整文件 100/100 行统计: {numstat_entry:?}");
+
+        let diff = commit_diff_inner(&p, &sha).unwrap();
+        let f = diff.files.iter().find(|f| f.path == "moved.txt").expect("moved.txt in commit diff");
+        assert_eq!((numstat_entry.0, numstat_entry.1), (f.additions, f.deletions), "numstat_map 与 get_commit_diff 口径必须一致");
+    }
+
+    #[test]
+    fn three_dot_compare_distinguishes_unrelated_from_merge_base_error() {
+        let tr = make_repo();
+        let dir = &tr.path;
+        let p = dir.to_string_lossy().to_string();
+
+        git(dir, &["checkout", "-q", "-b", "feat"]);
+        fs::write(dir.join("feat.txt"), "feat\n").unwrap();
+        git(dir, &["add", "feat.txt"]);
+        git(dir, &["commit", "-qm", "feat commit"]);
+        git(dir, &["checkout", "-q", "main"]);
+        fs::write(dir.join("main.txt"), "main2\n").unwrap();
+        git(dir, &["add", "main.txt"]);
+        git(dir, &["commit", "-qm", "main second commit"]);
+
+        // 制造无关历史（orphan 分支）：merge-base 退出码为 1 -> 提示「没有共同祖先」
+        git(dir, &["checkout", "--orphan", "orphan"]);
+        git(dir, &["commit", "-qm", "orphan root", "--allow-empty"]);
+        git(dir, &["checkout", "-q", "main"]);
+        let err_unrelated = compare_commits_inner(&p, "main", "orphan", true).unwrap_err();
+        assert!(err_unrelated.contains("没有共同祖先"), "退出码 1 才是无共同祖先: {err_unrelated}");
+
+        // 隐藏共同祖先（父提交）的松散对象文件，使 merge-base 遍历报 bad object（退出码 128），
+        // 而 rev-parse 解析两端 tip 仍成功，从而验证 compare_commits_inner 走「merge-base 失败」分支而非「无共同祖先」。
+        let feat_sha = git_out(dir, &["rev-parse", "feat"]);
+        let feat_sha = String::from_utf8(feat_sha.stdout).unwrap().trim().to_string();
+        let main_sha = git_out(dir, &["rev-parse", "main"]);
+        let main_sha = String::from_utf8(main_sha.stdout).unwrap().trim().to_string();
+        let common_parent = git_out(dir, &["rev-parse", &format!("{main_sha}~1")]);
+        let common_parent = String::from_utf8(common_parent.stdout).unwrap().trim().to_string();
+        let obj_rel = format!(".git/objects/{}/{}", &common_parent[..2], &common_parent[2..]);
+        let obj_path = dir.join(&obj_rel);
+        assert!(obj_path.exists(), "测试夹具要求祖先提交为松散对象: {obj_rel}");
+        let hidden_path = dir.join(format!("{obj_rel}.hidden"));
+        fs::rename(&obj_path, &hidden_path).unwrap();
+
+        let mb_check = git_out(dir, &["merge-base", &main_sha, &feat_sha]);
+        let mb_code = mb_check.status.code().unwrap_or(-1);
+        assert!(mb_code != 0 && mb_code != 1, "夹具应触发非 0/1 的 merge-base 错误，实际 code={mb_code}");
+
+        let err_corrupt = compare_commits_inner(&p, &main_sha, &feat_sha, true).unwrap_err();
+        assert!(!err_corrupt.contains("没有共同祖先"), "对象库错误不得误报为无共同祖先: {err_corrupt}");
+        assert!(err_corrupt.contains("merge-base"), "错误信息应指出 merge-base 计算失败: {err_corrupt}");
+
+        // 恢复对象文件以便 TempRepo 后续清理或其它断言不受影响
+        fs::rename(&hidden_path, &obj_path).unwrap();
     }
 
     fn git_with_stdin(dir: &PathBuf, args: &[&str], input: &[u8]) -> String {

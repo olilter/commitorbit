@@ -22,7 +22,7 @@ export function buildVirtualCommits(
       parents: headSha ? [headSha] : [],
       author: '',
       time: nowSec,
-      subject: `未提交改动（已暂存 ${worktree.staged} · 未暂存 ${worktree.unstaged} · 未跟踪 ${worktree.untracked}）`,
+      subject: `未提交改动（已暂存 ${worktree.staged} · 未暂存 ${worktree.unstaged} · 未跟踪 ${worktree.untracked}${worktree.truncated ? ' · 已截断' : ''}）`,
       refs: ['工作区'],
       virtual: 'worktree'
     })
@@ -60,6 +60,89 @@ export function buildLaneHints(layout: LayoutState | null): Map<string, { lane: 
     map.set(n.sha, { lane: n.lane, colorIdx: n.colorIdx })
   }
   return map
+}
+
+/**
+ * 稳定拓扑排序（子先父后，保证已加载父下标 > 子下标）：
+ * 以输入数组下标为优先级做 Kahn 最小堆排序，最大程度保持原有相对顺序（仅把乱序新提交移到其父节点之前）。
+ */
+export function orderCommitsTopologically(commits: CompactCommit[]): CompactCommit[] {
+  const uniq: CompactCommit[] = []
+  const shaToIdx = new Map<string, number>()
+  for (const c of commits) {
+    if (!shaToIdx.has(c.sha)) {
+      shaToIdx.set(c.sha, uniq.length)
+      uniq.push(c)
+    }
+  }
+  const n = uniq.length
+  if (n <= 1) return uniq
+
+  const inDeg = new Int32Array(n)
+  const parentIdxs: number[][] = new Array(n)
+  for (let i = 0; i < n; i++) {
+    const pIdxs: number[] = []
+    const seenP = new Set<number>()
+    for (const p of uniq[i].parents) {
+      const pi = shaToIdx.get(p)
+      if (pi !== undefined && pi !== i && !seenP.has(pi)) {
+        seenP.add(pi)
+        pIdxs.push(pi)
+        inDeg[pi]++ // inDeg[父] = 集合内子节点数；子节点出队后才允许父节点出队
+      }
+    }
+    parentIdxs[i] = pIdxs
+  }
+
+  // 节点下标本身即输入顺序 rank，直接用数值最小堆保持稳定性
+  const heap: number[] = []
+  const heapPush = (v: number) => {
+    heap.push(v)
+    let i = heap.length - 1
+    while (i > 0) {
+      const p = (i - 1) >> 1
+      if (heap[p] <= heap[i]) break
+      const tmp = heap[p]; heap[p] = heap[i]; heap[i] = tmp
+      i = p
+    }
+  }
+  const heapPop = (): number => {
+    const top = heap[0]
+    const last = heap.pop()!
+    if (heap.length > 0) {
+      heap[0] = last
+      let i = 0
+      for (;;) {
+        const l = i * 2 + 1
+        const r = l + 1
+        let m = i
+        if (l < heap.length && heap[l] < heap[m]) m = l
+        if (r < heap.length && heap[r] < heap[m]) m = r
+        if (m === i) break
+        const tmp = heap[m]; heap[m] = heap[i]; heap[i] = tmp
+        i = m
+      }
+    }
+    return top
+  }
+
+  for (let i = 0; i < n; i++) if (inDeg[i] === 0) heapPush(i)
+  const out: CompactCommit[] = []
+  const emitted = new Uint8Array(n)
+  while (heap.length > 0) {
+    const u = heapPop()
+    emitted[u] = 1
+    out.push(uniq[u])
+    for (const pi of parentIdxs[u]) {
+      inDeg[pi]--
+      if (inDeg[pi] === 0) heapPush(pi)
+    }
+  }
+  if (out.length < n) {
+    // 理论 Git DAG 不会出现环；防御性兜底保证不丢节点
+    for (let i = 0; i < n; i++) if (!emitted[i]) out.push(uniq[i])
+  }
+  return out
 }
 
 /** 统计严格拓扑违例数：任何已加载父提交的下标必须严格大于子提交下标（0 表示全部合规） */
