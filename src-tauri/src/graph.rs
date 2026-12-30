@@ -179,14 +179,10 @@ fn open_and_load(path: &str) -> Result<RepoSession, String> {
             .all()
             .map_err(|e| format!("初始化提交遍历失败: {e}"))?;
         for item in walk {
-            match item {
-                Ok(info) => {
-                    let parents: Vec<String> = info.parent_ids.iter().map(|id| id.to_string()).collect();
-                    let sha = info.id.to_string();
-                    order.push(CachedCommit { oid: info.id, sha, parents });
-                }
-                Err(_) => continue,
-            }
+            let info = item.map_err(|e| format!("遍历提交失败: {e}"))?;
+            let parents: Vec<String> = info.parent_ids.iter().map(|id| id.to_string()).collect();
+            let sha = info.id.to_string();
+            order.push(CachedCommit { oid: info.id, sha, parents });
         }
     }
 
@@ -386,6 +382,7 @@ fn get_commit_detail_inner(path: &str, sha: &str) -> Result<CommitDetail, String
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
 
     #[test]
     fn topo_order_pagination_and_detail_on_local_repo() {
@@ -414,11 +411,12 @@ mod tests {
         }
         assert!(checked_edges > 0);
 
-        // 分页游标无重叠、连续
-        let p1 = build_page(repo_path, 0, 120, &session).unwrap();
-        let p2 = build_page(repo_path, 120, 120, &session).unwrap();
-        assert_eq!(p1.commits.len(), 120);
-        assert_ne!(p1.next_cursor, p2.next_cursor);
+        // 分页游标无重叠、连续（按仓库实际大小取页大小）
+        let page_size = 5usize.min(session.order.len().max(1));
+        let p1 = build_page(repo_path, 0, page_size, &session).unwrap();
+        let p2 = build_page(repo_path, page_size, page_size, &session).unwrap();
+        assert_eq!(p1.commits.len(), page_size);
+        assert!(p2.commits.len() <= page_size);
         let set1: HashSet<_> = p1.commits.iter().map(|c| c.sha.clone()).collect();
         for c in &p2.commits {
             assert!(!set1.contains(&c.sha), "page overlap on {}", c.sha);
