@@ -1,0 +1,175 @@
+<template>
+  <div class="cg-wrap">
+    <div ref="stageRef" class="cg-stage" tabindex="0"></div>
+
+    <!-- 悬浮性能 HUD -->
+    <div class="cg-hud mono">
+      <span class="hud-item"><i class="dot" :style="{ background: fpsColor }"></i>{{ hud.fps }} FPS</span>
+      <span class="hud-sep">·</span>
+      <span>绘制 {{ hud.drawMs }}ms</span>
+      <span class="hud-sep">·</span>
+      <span>可见节点 {{ hud.visibleNodes.toLocaleString() }} / {{ store.totalLoaded.toLocaleString() }}</span>
+      <span class="hud-sep">·</span>
+      <span>标签 {{ hud.labelCount }}</span>
+      <span class="hud-sep">·</span>
+      <span>缩放 {{ Math.round(hud.scale * 100) }}%</span>
+      <span v-if="store.metrics.layoutMs" class="hud-sep">·</span>
+      <span v-if="store.metrics.layoutMs" class="hud-accent">布局 {{ store.metrics.layoutMs }}ms</span>
+    </div>
+
+    <!-- 自动翻页 / 加载按钮 -->
+    <div v-if="store.hasMore || store.loadingMore" class="cg-more">
+      <button class="pill-btn" :disabled="store.loadingMore" @click="store.loadMoreLocal()">
+        {{ store.loadingMore ? '正在拉取更早历史…' : '向更早历史加载 500 条（滚到左边缘也会自动加载）' }}
+      </button>
+    </div>
+
+    <div class="cg-legend">
+      <span><i class="lg" style="background:#2bb8a8"></i>主线 / 开放</span>
+      <span><i class="lg" style="background:#fbbf24"></i>评审中 / 标签</span>
+      <span><i class="lg" style="background:#f87171"></i>冲突预警</span>
+    </div>
+  </div>
+</template>
+
+<script setup lang="ts">
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { GraphRenderer, type RenderStats } from '../render/GraphRenderer'
+import { useGraphStore } from '../stores/graph'
+
+const store = useGraphStore()
+const stageRef = ref<HTMLDivElement | null>(null)
+let renderer: GraphRenderer | null = null
+
+const hud = reactive<RenderStats>({
+  fps: 60, drawMs: 0, visibleNodes: 0, visibleEdges: 0, labelCount: 0, scale: 1
+})
+
+const fpsColor = computed(() => (hud.fps >= 50 ? '#2bb8a8' : hud.fps >= 30 ? '#fbbf24' : '#f87171'))
+
+let autoTimer: number | undefined
+
+onMounted(async () => {
+  await nextTick()
+  if (!stageRef.value) return
+  renderer = new GraphRenderer(stageRef.value, {
+    onNodeClick: (sha, additive) => store.toggleSelect(sha, additive),
+    onHoverChange: (sha) => { store.hoverSha = sha },
+    onStats: (s) => Object.assign(hud, s)
+  })
+  if (store.layout) renderer.setLayout(store.layout, store.links, false)
+
+  autoTimer = window.setInterval(() => {
+    if (!renderer || store.mode !== 'local' || !store.hasMore || store.loadingMore || !store.layout) return
+    const cam = renderer.getCamera()
+    const st = store.layout
+    if (st.orientation === 'orbit') {
+      const wxLeft = cam.x - stageRef.value!.clientWidth / (2 * cam.scale)
+      const idxLeft = -wxLeft / st.colGap
+      if (idxLeft > st.count - 120) store.loadMoreLocal()
+    } else {
+      const wyBottom = cam.y + stageRef.value!.clientHeight / (2 * cam.scale)
+      const idxBottom = wyBottom / st.laneGap
+      if (idxBottom > st.count - 120) store.loadMoreLocal()
+    }
+  }, 600)
+})
+
+watch(() => store.version, () => {
+  if (renderer && store.layout) renderer.setLayout(store.layout, store.links, true)
+})
+
+watch(() => store.resetToken, async () => {
+  await nextTick()
+  if (renderer && store.layout) renderer.resetView()
+})
+
+watch(() => store.links, (l) => {
+  if (renderer && store.layout) renderer.setLayout(store.layout, l, true)
+})
+
+watch(() => store.selectedShas, (shas) => {
+  renderer?.setSelection(shas.slice())
+}, { deep: true })
+
+function resetView() { renderer?.resetView() }
+function clearOffsets() { renderer?.clearOffsets() }
+function focusSha(sha: string) { renderer?.focusSha(sha, 1) }
+
+defineExpose({ resetView, clearOffsets, focusSha })
+onBeforeUnmount(() => {
+  if (autoTimer) window.clearInterval(autoTimer)
+  renderer?.destroy()
+  renderer = null
+})
+</script>
+
+<style scoped>
+.cg-wrap {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  overflow: hidden;
+  background: #0d0f14;
+}
+.cg-stage {
+  position: absolute;
+  inset: 0;
+  cursor: grab;
+  user-select: none;
+  touch-action: none;
+  outline: none;
+}
+.cg-hud {
+  position: absolute;
+  left: 14px;
+  bottom: 14px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 12px;
+  border-radius: 8px;
+  background: rgba(17, 20, 27, 0.86);
+  border: 1px solid #232834;
+  font-size: 11.5px;
+  color: #aab4c4;
+  backdrop-filter: blur(8px);
+  pointer-events: none;
+}
+.hud-item { display: inline-flex; align-items: center; gap: 6px; font-weight: 600; color: #e5edf6; }
+.hud-sep { color: #3a4356; }
+.hud-accent { color: #5eead4; }
+.dot { width: 7px; height: 7px; border-radius: 50%; display: inline-block; }
+.cg-more {
+  position: absolute;
+  top: 14px;
+  left: 50%;
+  transform: translateX(-50%);
+}
+.pill-btn {
+  background: rgba(17, 20, 27, 0.9);
+  color: #5eead4;
+  border: 1px solid rgba(43, 184, 168, 0.45);
+  border-radius: 999px;
+  padding: 6px 16px;
+  font-size: 12px;
+  cursor: pointer;
+}
+.pill-btn:hover { background: rgba(43, 184, 168, 0.14); }
+.cg-legend {
+  position: absolute;
+  right: 14px;
+  bottom: 14px;
+  display: flex;
+  gap: 14px;
+  font-size: 11px;
+  color: #8e9bb0;
+  background: rgba(17, 20, 27, 0.8);
+  padding: 7px 12px;
+  border-radius: 8px;
+  border: 1px solid #232834;
+  pointer-events: none;
+}
+.lg { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 5px; }
+</style>

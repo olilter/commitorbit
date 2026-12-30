@@ -1,0 +1,762 @@
+import { PALETTE, edgeGeometry, type LayoutNode, type LayoutState } from '../core/layout'
+import { visibleCandidateRange, worldToScreen, type Camera, type ViewRect } from '../core/viewport'
+import type { RelationLink } from '../core/types'
+
+export interface RendererCallbacks {
+  onNodeClick?: (sha: string, additive: boolean) => void
+  onHoverChange?: (sha: string | null) => void
+  onCameraChange?: (cam: Camera) => void
+  onStats?: (stats: RenderStats) => void
+  onOffsetsChange?: () => void
+}
+
+export interface RenderStats {
+  fps: number
+  drawMs: number
+  visibleNodes: number
+  visibleEdges: number
+  labelCount: number
+  scale: number
+}
+
+interface LabelSlot {
+  el: HTMLDivElement
+  refsEl: HTMLDivElement
+  msgEl: HTMLDivElement
+  metaEl: HTMLDivElement
+  sha: string
+  lastTf: string
+  compact: boolean
+}
+
+const MAX_LABEL_SLOTS = 260
+const REL_COLORS: Record<RelationLink['status'], string> = {
+  open: '#2bb8a8',
+  reviewing: '#fbbf24',
+  conflict: '#f87171'
+}
+
+/**
+ * 三层渲染器（与 Vue 响应式解耦）：
+ * 1. 底层 baseCanvas：固定视口尺寸，批量按颜色 stroke/fill 画边与圆点
+ * 2. 顶层 topCanvas：hover 邻接高亮、选中双环、PR/冲突关系弧
+ * 3. HTML 标签池：sha 稳定槽位复用，平移缩放仅更新 transform: translate3d
+ */
+export class GraphRenderer {
+  private stage: HTMLDivElement
+  private baseCanvas: HTMLCanvasElement
+  private topCanvas: HTMLCanvasElement
+  private labelLayer: HTMLDivElement
+  private bctx: CanvasRenderingContext2D
+  private tctx: CanvasRenderingContext2D
+  private labelPool: LabelSlot[] = []
+  private freeSlots: number[] = []
+  private activeSlots = new Map<string, number>()
+
+  private layout: LayoutState | null = null
+  private links: RelationLink[] = []
+  private offsets = new Map<string, { dx: number; dy: number }>()
+  private selected: string[] = []
+  private hoverSha: string | null = null
+
+  private cam: Camera = { x: 0, y: 0, scale: 1 }
+  private view: ViewRect = { width: 1, height: 1 }
+  private dpr = Math.min(window.devicePixelRatio || 1, 2)
+
+  private rafId = 0
+  private dirtyBase = true
+  private dirtyTop = true
+  private running = true
+  private ro: ResizeObserver | null = null
+
+  private cb: RendererCallbacks
+  private drag: {
+    mode: '' | 'pan' | 'node'
+    pointerId: number
+    moved: boolean
+    startX: number
+    startY: number
+    camX: number
+    camY: number
+    nodeSha: string
+    baseDx: number
+    baseDy: number
+    nodeOrigX: number
+    nodeOrigY: number
+  } = {
+    mode: '', pointerId: -1, moved: false, startX: 0, startY: 0,
+    camX: 0, camY: 0, nodeSha: '', baseDx: 0, baseDy: 0, nodeOrigX: 0, nodeOrigY: 0
+  }
+
+  private lastFrameTs = 0
+  private fpsAcc = 0
+  private fpsFrames = 0
+  private fps = 60
+  private lastStatsTs = 0
+  private lastDrawMs = 0
+  private lastVisCount = 0
+  private lastEdgeCount = 0
+  private lastLabelCount = 0
+
+  constructor(stage: HTMLDivElement, cb: RendererCallbacks) {
+    this.stage = stage
+    this.cb = cb
+    this.baseCanvas = document.createElement('canvas')
+    this.topCanvas = document.createElement('canvas')
+    this.labelLayer = document.createElement('div')
+
+    for (const c of [this.baseCanvas, this.topCanvas]) {
+      c.style.position = 'absolute'
+      c.style.left = '0'
+      c.style.top = '0'
+      c.style.width = '100%'
+      c.style.height = '100%'
+    }
+    this.topCanvas.style.pointerEvents = 'none'
+    this.labelLayer.style.position = 'absolute'
+    this.labelLayer.style.inset = '0'
+    this.labelLayer.style.pointerEvents = 'none'
+    this.labelLayer.style.overflow = 'hidden'
+
+    this.stage.appendChild(this.baseCanvas)
+    this.stage.appendChild(this.labelLayer)
+    this.stage.appendChild(this.topCanvas)
+    this.bctx = this.baseCanvas.getContext('2d', { alpha: false })!
+    this.tctx = this.topCanvas.getContext('2d')!
+
+    for (let i = MAX_LABEL_SLOTS - 1; i >= 0; i--) {
+      const el = document.createElement('div')
+      el.className = 'orb-label'
+      el.style.display = 'none'
+      const refsEl = document.createElement('div')
+      refsEl.className = 'orb-label-refs'
+      const msgEl = document.createElement('div')
+      msgEl.className = 'orb-label-msg'
+      const metaEl = document.createElement('div')
+      metaEl.className = 'orb-label-meta'
+      el.append(refsEl, msgEl, metaEl)
+      this.labelLayer.appendChild(el)
+      this.labelPool.push({ el, refsEl, msgEl, metaEl, sha: '', lastTf: '', compact: false })
+      this.freeSlots.push(i)
+    }
+
+    this.stage.addEventListener('pointerdown', this.onPointerDown)
+    this.stage.addEventListener('pointermove', this.onPointerMove)
+    this.stage.addEventListener('pointerup', this.onPointerUp)
+    this.stage.addEventListener('pointercancel', this.onPointerUp)
+    this.stage.addEventListener('pointerleave', this.onPointerLeave)
+    this.stage.addEventListener('wheel', this.onWheel, { passive: false })
+    this.stage.addEventListener('dblclick', this.onDblClick)
+
+    this.ro = new ResizeObserver(() => this.resize())
+    this.ro.observe(this.stage)
+    this.resize()
+    this.loop(0)
+  }
+
+  destroy() {
+    this.running = false
+    cancelAnimationFrame(this.rafId)
+    this.ro?.disconnect()
+    this.stage.removeEventListener('pointerdown', this.onPointerDown)
+    this.stage.removeEventListener('pointermove', this.onPointerMove)
+    this.stage.removeEventListener('pointerup', this.onPointerUp)
+    this.stage.removeEventListener('pointercancel', this.onPointerUp)
+    this.stage.removeEventListener('pointerleave', this.onPointerLeave)
+    this.stage.removeEventListener('wheel', this.onWheel)
+    this.stage.removeEventListener('dblclick', this.onDblClick)
+  }
+
+  private resize() {
+    const rect = this.stage.getBoundingClientRect()
+    this.view = { width: Math.max(1, rect.width), height: Math.max(1, rect.height) }
+    this.dpr = Math.min(window.devicePixelRatio || 1, 2)
+    for (const c of [this.baseCanvas, this.topCanvas]) {
+      c.width = Math.round(this.view.width * this.dpr)
+      c.height = Math.round(this.view.height * this.dpr)
+    }
+    this.requestDraw(true, true)
+  }
+
+  setLayout(layout: LayoutState, links: RelationLink[], keepCamera = false) {
+    this.layout = layout
+    this.links = links
+    // 清理指向已消失节点的 offsets 与槽位
+    for (const key of Array.from(this.activeSlots.keys())) {
+      if (layout.bySha.get(key) === undefined) this.releaseSlot(key)
+    }
+    if (!keepCamera) this.resetView()
+    else this.requestDraw(true, true)
+  }
+
+  setSelection(shas: string[]) {
+    this.selected = shas
+    this.requestDraw(false, true)
+  }
+
+  setHover(sha: string | null) {
+    if (this.hoverSha === sha) return
+    this.hoverSha = sha
+    this.requestDraw(false, true)
+  }
+
+  clearOffsets() {
+    this.offsets.clear()
+    if (this.layout) {
+      for (const n of this.layout.nodes) {
+        if (!n) continue
+        n.x = n.bx
+        n.y = n.by
+      }
+    }
+    this.cb.onOffsetsChange?.()
+    this.requestDraw(true, true)
+  }
+
+  getCamera() { return { ...this.cam } }
+
+  focusSha(sha: string, animateScale?: number) {
+    if (!this.layout) return
+    const idx = this.layout.bySha.get(sha)
+    if (idx === undefined) return
+    const n = this.layout.nodes[idx]
+    this.cam.x = n.x
+    this.cam.y = n.y
+    if (animateScale) this.cam.scale = animateScale
+    this.requestDraw(true, true)
+  }
+
+  resetView() {
+    if (!this.layout || this.layout.count === 0) return
+    this.cam.scale = 1
+    if (this.layout.orientation === 'orbit') {
+      // 让最新提交（index 0, bx=0）位于视口偏右位置，左侧留给历史时间流
+      this.cam.x = -this.view.width * 0.28 / this.cam.scale
+      this.cam.y = (this.view.height * 0.5) / this.cam.scale
+    } else {
+      this.cam.x = -this.view.width * 0.36 / this.cam.scale
+      this.cam.y = (this.view.height * 0.4) / this.cam.scale
+    }
+    this.cb.onCameraChange?.(this.cam)
+    this.requestDraw(true, true)
+  }
+
+  private requestDraw(base: boolean, top: boolean) {
+    this.dirtyBase = this.dirtyBase || base
+    this.dirtyTop = this.dirtyTop || top
+  }
+
+  private loop = (ts: number) => {
+    if (!this.running) return
+    this.rafId = requestAnimationFrame(this.loop)
+
+    if (this.lastFrameTs > 0) {
+      const dt = ts - this.lastFrameTs
+      this.fpsAcc += dt
+      this.fpsFrames++
+    }
+    this.lastFrameTs = ts
+
+    if (this.dirtyBase) {
+      const t0 = performance.now()
+      this.renderBase()
+      this.lastDrawMs = performance.now() - t0
+      this.dirtyBase = false
+    }
+    if (this.dirtyTop) {
+      this.renderTop()
+      this.dirtyTop = false
+    }
+
+    if (ts - this.lastStatsTs > 250) {
+      if (this.fpsAcc > 0) this.fps = Math.round(1000 / (this.fpsAcc / this.fpsFrames))
+      this.fpsAcc = 0
+      this.fpsFrames = 0
+      this.lastStatsTs = ts
+      this.cb.onStats?.({
+        fps: this.dirtyBase || this.drag.mode !== '' ? this.fps : this.fps,
+        drawMs: Math.round(this.lastDrawMs * 100) / 100,
+        visibleNodes: this.lastVisCount,
+        visibleEdges: this.lastEdgeCount,
+        labelCount: this.lastLabelCount,
+        scale: Math.round(this.cam.scale * 100) / 100
+      })
+    }
+  }
+
+  /** 计算当前屏幕可见的候选节点下标列表（仅遍历主轴可见区间） */
+  private collectVisible(out: number[]): number {
+    const st = this.layout
+    out.length = 0
+    if (!st || st.count === 0) return 0
+    const [i0, i1] = visibleCandidateRange(st, this.cam, this.view, 420)
+    const syMin = -60
+    const syMax = this.view.height + 60
+    for (let i = i0; i <= i1; i++) {
+      const n = st.nodes[i]
+      if (!n) continue
+      const sy = (n.y - this.cam.y) * this.cam.scale + this.view.height / 2
+      if (sy >= syMin && sy <= syMax) out.push(i)
+    }
+    return out.length
+  }
+
+  private visBuf: number[] = []
+
+  private renderBase() {
+    const ctx = this.bctx
+    const st = this.layout
+    ctx.save()
+    ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0)
+    ctx.fillStyle = '#0d0f14'
+    ctx.fillRect(0, 0, this.view.width, this.view.height)
+
+    if (!st || st.count === 0) {
+      ctx.restore()
+      this.updateLabels([])
+      return
+    }
+
+    const scale = this.cam.scale
+    const w2sX = (wx: number) => (wx - this.cam.x) * scale + this.view.width / 2
+    const w2sY = (wy: number) => (wy - this.cam.y) * scale + this.view.height / 2
+
+    // 背景点阵（按屏幕网格绘制，开销极低）
+    const grid = Math.max(22 * Math.min(scale, 1.5), 18)
+    const ox = ((w2sX(0) % grid) + grid) % grid
+    const oy = ((w2sY(0) % grid) + grid) % grid
+    ctx.fillStyle = 'rgba(255,255,255,0.035)'
+    for (let x = ox; x < this.view.width; x += grid) {
+      for (let y = oy; y < this.view.height; y += grid) {
+        ctx.fillRect(x, y, 1, 1)
+      }
+    }
+
+    const visCount = this.collectVisible(this.visBuf)
+    this.lastVisCount = visCount
+
+    // 1) 画连线：按颜色分批合并 Path（最多 PALETTE.length 次 stroke）
+    ctx.lineCap = 'round'
+    const drawNodes = scale >= 0.25
+    const lineWMain = Math.max(0.9, 1.8 * Math.min(scale, 1.4))
+    const lineWBranch = Math.max(0.7, 1.25 * Math.min(scale, 1.4))
+
+    let drawnEdges = 0
+    for (let ci = 0; ci < PALETTE.length; ci++) {
+      ctx.beginPath()
+      let count = 0
+      for (let k = 0; k < visCount; k++) {
+        const childIdx = this.visBuf[k]
+        const child = st.nodes[childIdx]
+        const cis = st.childEdges[childIdx]
+        if (!cis) continue
+        for (let e = 0; e < cis.length; e++) {
+          const edge = st.edges[cis[e]]
+          const ciColor = child.isMain ? 0 : edge.colorIdx
+          if (ciColor !== ci) continue
+          const pIdx = st.bySha.get(edge.parentSha)
+          const parent = pIdx !== undefined ? st.nodes[pIdx] : undefined
+          // 粗略剔除两端都在屏幕外且连线不可能穿越屏幕的情况（父在子右侧屏幕外则跳过）
+          if (parent) {
+            const psx = w2sX(parent.x), psy = w2sY(parent.y)
+            const csx = w2sX(child.x), csy = w2sY(child.y)
+            if ((psx < -300 && csx < -300) || (psx > this.view.width + 300 && csx > this.view.width + 300) ||
+                (psy < -300 && csy < -300) || (psy > this.view.height + 300 && csy > this.view.height + 300)) continue
+          }
+          const [x1, y1, c1x, c1y, c2x, c2y, x2, y2] = edgeGeometry(
+            child, parent, st.orientation, edge.laneTo, st.laneGap, st.colGap
+          )
+          ctx.moveTo(w2sX(x1), w2sY(y1))
+          ctx.bezierCurveTo(w2sX(c1x), w2sY(c1y), w2sX(c2x), w2sY(c2y), w2sX(x2), w2sY(y2))
+          count++
+        }
+      }
+      if (count > 0) {
+        ctx.strokeStyle = PALETTE[ci]
+        ctx.globalAlpha = ci === 0 ? 0.85 : 0.62
+        ctx.lineWidth = ci === 0 ? lineWMain : lineWBranch
+        ctx.stroke()
+        drawnEdges += count
+      }
+    }
+    ctx.globalAlpha = 1
+    this.lastEdgeCount = drawnEdges
+
+    // 2) 画节点：按颜色批量填充圆点
+    ctx.fillStyle = '#0d0f14'
+    for (let ci = 0; ci < PALETTE.length; ci++) {
+      ctx.beginPath()
+      for (let k = 0; k < visCount; k++) {
+        const n = st.nodes[this.visBuf[k]]
+        const colorIdx = n.isMain ? 0 : n.colorIdx
+        if (colorIdx !== ci) continue
+        const sx = w2sX(n.x), sy = w2sY(n.y)
+        const r = (n.isHead || n.tags.length ? 5 : 3.5) * Math.min(Math.max(scale, 0.35), 1.4)
+        ctx.moveTo(sx + r, sy)
+        ctx.arc(sx, sy, r, 0, Math.PI * 2)
+      }
+      ctx.fillStyle = PALETTE[ci]
+      ctx.fill()
+    }
+
+    // 分支头/标签/合并节点外环（仅高 scale 绘制）
+    if (drawNodes && scale >= 0.42) {
+      ctx.lineWidth = 1.2
+      for (let k = 0; k < visCount; k++) {
+        const n = st.nodes[this.visBuf[k]]
+        if (!n.isHead && n.tags.length === 0 && !n.isMerge) continue
+        const sx = w2sX(n.x), sy = w2sY(n.y)
+        const colorIdx = n.isMain ? 0 : n.colorIdx
+        ctx.beginPath()
+        ctx.arc(sx, sy, (n.isHead || n.tags.length ? 5 : 4.5) * Math.min(scale, 1.3) + 3.5, 0, Math.PI * 2)
+        ctx.strokeStyle = n.tags.length ? '#fbbf24' : PALETTE[colorIdx]
+        ctx.globalAlpha = 0.65
+        ctx.stroke()
+      }
+      ctx.globalAlpha = 1
+    }
+    ctx.restore()
+
+    this.updateLabelsFromIndices(st, this.visBuf)
+  }
+
+  private traceCurve(ctx: CanvasRenderingContext2D, x1: number, y1: number, c1x: number, c1y: number, c2x: number, c2y: number, x2: number, y2: number) {
+    const s = this.cam.scale
+    ctx.moveTo((x1 - this.cam.x) * s + this.view.width / 2, (y1 - this.cam.y) * s + this.view.height / 2)
+    ctx.bezierCurveTo(
+      (c1x - this.cam.x) * s + this.view.width / 2, (c1y - this.cam.y) * s + this.view.height / 2,
+      (c2x - this.cam.x) * s + this.view.width / 2, (c2y - this.cam.y) * s + this.view.height / 2,
+      (x2 - this.cam.x) * s + this.view.width / 2, (y2 - this.cam.y) * s + this.view.height / 2
+    )
+  }
+
+  private renderTop() {
+    const ctx = this.tctx
+    const st = this.layout
+    ctx.save()
+    ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0)
+    ctx.clearRect(0, 0, this.view.width, this.view.height)
+    if (!st || st.count === 0) { ctx.restore(); return }
+
+    const s = this.cam.scale
+    const w2sX = (wx: number) => (wx - this.cam.x) * s + this.view.width / 2
+    const w2sY = (wy: number) => (wy - this.cam.y) * s + this.view.height / 2
+
+    // 1) PR / 冲突关系弧线（仅当两端节点都在加载列表中）
+    for (const link of this.links) {
+      const si = st.bySha.get(link.sourceSha)
+      const ti = st.bySha.get(link.targetSha)
+      if (si === undefined || ti === undefined) continue
+      const sn = st.nodes[si], tn = st.nodes[ti]
+      const color = REL_COLORS[link.status]
+      const bow = st.orientation === 'orbit' ? Math.min(Math.abs(sn.x - tn.x) * 0.22, 220) + 46 : Math.min(Math.abs(sn.y - tn.y) * 0.2, 180) + 40
+      let c1x: number, c1y: number, c2x: number, c2y: number, mx: number, my: number
+      if (st.orientation === 'orbit') {
+        c1x = sn.x + (tn.x - sn.x) * 0.3
+        c1y = sn.y - bow
+        c2x = sn.x + (tn.x - sn.x) * 0.7
+        c2y = tn.y - bow
+      } else {
+        c1x = sn.x + bow * 0.5
+        c1y = sn.y + (tn.y - sn.y) * 0.25
+        c2x = tn.x + bow * 0.5
+        c2y = tn.y - (tn.y - sn.y) * 0.25
+      }
+      mx = (sn.x + tn.x) / 2 + (st.orientation === 'orbit' ? 0 : bow * 0.38)
+      my = (sn.y + tn.y) / 2 - (st.orientation === 'orbit' ? bow * 0.74 : 0)
+
+      const msx = w2sX(mx), msy = w2sY(my)
+      // 标签在屏幕附近或两端可见时才画（粗略剔除）
+      if (msx < -200 || msx > this.view.width + 200 || msy < -200 || msy > this.view.height + 200) continue
+
+      ctx.beginPath()
+      this.traceCurve(ctx, sn.x, sn.y - 8, c1x, c1y, c2x, c2y, tn.x, tn.y - 8)
+      ctx.strokeStyle = color
+      ctx.lineWidth = 1.5
+      ctx.setLineDash(link.status === 'conflict' ? [3, 4] : [6, 5])
+      ctx.globalAlpha = 0.85
+      ctx.stroke()
+      ctx.setLineDash([])
+      ctx.globalAlpha = 1
+
+      // 绘制 PR 胶囊徽章
+      const label = link.label
+      ctx.font = '600 10px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace'
+      const tw = ctx.measureText(label).width + 14
+      const bx = msx - tw / 2, by = msy - 10
+      ctx.fillStyle = '#11141b'
+      ctx.strokeStyle = color
+      ctx.lineWidth = 1
+      ctx.beginPath()
+      ctx.roundRect(bx, by, tw, 20, 5)
+      ctx.fill()
+      ctx.stroke()
+      ctx.fillStyle = color
+      ctx.textAlign = 'center'
+      ctx.textBaseline = 'middle'
+      ctx.fillText(label, msx, msy + 0.5)
+    }
+
+    // 2) Hover 关联边高亮（使用邻接索引 O(degree)）
+    const activeSha = this.hoverSha || (this.selected.length === 1 ? this.selected[0] : null)
+    if (activeSha) {
+      const idx = st.bySha.get(activeSha)
+      if (idx !== undefined) {
+        const node = st.nodes[idx]
+        const edgeSet = new Set<number>([
+          ...(st.childEdges[idx] || []),
+          ...(st.parentEdges.get(activeSha) || [])
+        ])
+        ctx.beginPath()
+        for (const ei of edgeSet) {
+          const e = st.edges[ei]
+          const child = st.nodes[e.childIndex]
+          const pi = st.bySha.get(e.parentSha)
+          const parent = pi !== undefined ? st.nodes[pi] : undefined
+          const [x1, y1, c1x, c1y, c2x, c2y, x2, y2] = edgeGeometry(child, parent, st.orientation, e.laneTo, st.laneGap, st.colGap)
+          this.traceCurve(ctx, x1, y1, c1x, c1y, c2x, c2y, x2, y2)
+        }
+        ctx.strokeStyle = '#5eead4'
+        ctx.lineWidth = 2.4
+        ctx.globalAlpha = 0.95
+        ctx.stroke()
+        ctx.globalAlpha = 1
+        // hover 节点外圈
+        ctx.beginPath()
+        ctx.arc(w2sX(node.x), w2sY(node.y), 11, 0, Math.PI * 2)
+        ctx.strokeStyle = '#5eead4'
+        ctx.lineWidth = 1.5
+        ctx.stroke()
+      }
+    }
+
+    // 3) 选中环（支持 2 个对比序号徽标）
+    this.selected.forEach((sha, order) => {
+      const idx = st.bySha.get(sha)
+      if (idx === undefined) return
+      const n = st.nodes[idx]
+      const sx = w2sX(n.x), sy = w2sY(n.y)
+      ctx.beginPath()
+      ctx.arc(sx, sy, 13, 0, Math.PI * 2)
+      ctx.strokeStyle = '#5eead4'
+      ctx.lineWidth = 2
+      ctx.stroke()
+      ctx.fillStyle = '#0f3d38'
+      ctx.beginPath()
+      ctx.arc(sx + 12, sy - 12, 9, 0, Math.PI * 2)
+      ctx.fill()
+      ctx.strokeStyle = '#5eead4'
+      ctx.lineWidth = 1
+      ctx.stroke()
+      ctx.fillStyle = '#e6fffa'
+      ctx.font = '700 11px ui-monospace, monospace'
+      ctx.textAlign = 'center'
+      ctx.textBaseline = 'middle'
+      ctx.fillText(String(order + 1), sx + 12, sy - 11.5)
+    })
+
+    ctx.restore()
+  }
+
+  private updateLabelsFromIndices(st: LayoutState, indices: number[]) {
+    if (this.cam.scale < 0.36) {
+      this.updateLabels([])
+      return
+    }
+    // 挑有内容的标签（分支头/标签/合并提交，或缩放足够时普通提交），避免过度密集
+    const picked: number[] = []
+    const scale = this.cam.scale
+    for (let k = 0; k < indices.length && picked.length < MAX_LABEL_SLOTS; k++) {
+      const i = indices[k]
+      const n = st.nodes[i]
+      if (scale < 0.55 && n.branches.length === 0 && n.tags.length === 0 && !n.isHead) continue
+      picked.push(i)
+    }
+    this.updateLabels(picked.map(i => st.nodes[i]))
+  }
+
+  private updateLabels(nodes: LayoutNode[]) {
+    const keep = new Set<string>()
+    const compact = this.cam.scale < 0.62
+    for (const n of nodes) {
+      keep.add(n.sha)
+      let slotIdx = this.activeSlots.get(n.sha)
+      if (slotIdx === undefined) {
+        if (this.freeSlots.length === 0) {
+          for (const k of Array.from(this.activeSlots.keys())) {
+            if (!keep.has(k)) { this.releaseSlot(k); break }
+          }
+        }
+        if (this.freeSlots.length === 0) continue
+        slotIdx = this.freeSlots.pop()!
+        this.activeSlots.set(n.sha, slotIdx)
+      }
+      const slot = this.labelPool[slotIdx]
+      if (slot.sha !== n.sha) {
+        slot.sha = n.sha
+        // 只写一次文本内容，平移缩放绝不重写 DOM 文本
+        const refNames = [...n.branches, ...(n.tags.length ? n.tags.map(t => `✦ ${t}`) : [])]
+        slot.refsEl.textContent = refNames.join('  ')
+        slot.refsEl.style.display = refNames.length ? '' : 'none'
+        slot.refsEl.style.color = n.branches.length === 0 && n.tags.length > 0 ? '#fbbf24' : '#5eead4'
+        slot.msgEl.textContent = n.subject
+        slot.metaEl.textContent = n.sha.slice(0, 7)
+      }
+      if (slot.compact !== compact) {
+        slot.compact = compact
+        slot.msgEl.style.display = compact ? 'none' : ''
+      }
+      const sx = (n.x - this.cam.x) * this.cam.scale + this.view.width / 2
+      const sy = (n.y - this.cam.y) * this.cam.scale + this.view.height / 2
+      slot.el.style.display = ''
+      const tf = `translate3d(${Math.round(sx - 95)}px, ${Math.round(sy - 52)}px, 0)`
+      if (slot.lastTf !== tf) {
+        slot.el.style.transform = tf
+        slot.lastTf = tf
+      }
+    }
+
+    for (const key of Array.from(this.activeSlots.keys())) {
+      if (!keep.has(key)) this.releaseSlot(key)
+    }
+    this.lastLabelCount = nodes.length
+  }
+
+  private releaseSlot(sha: string) {
+    const idx = this.activeSlots.get(sha)
+    if (idx === undefined) return
+    this.activeSlots.delete(sha)
+    const slot = this.labelPool[idx]
+    slot.el.style.display = 'none'
+    slot.sha = ''
+    slot.metaEl.dataset.v = ''
+    this.freeSlots.push(idx)
+  }
+
+  private hitTest(clientX: number, clientY: number): LayoutNode | null {
+    const rect = this.stage.getBoundingClientRect()
+    const sx = clientX - rect.left
+    const sy = clientY - rect.top
+    if (!this.layout || this.layout.count === 0) return null
+    const visCount = this.collectVisible(this.visBuf)
+    let best: LayoutNode | null = null
+    let bestD2 = 14 * 14
+    for (let k = 0; k < visCount; k++) {
+      const n = this.layout.nodes[this.visBuf[k]]
+      const nx = (n.x - this.cam.x) * this.cam.scale + this.view.width / 2
+      const ny = (n.y - this.cam.y) * this.cam.scale + this.view.height / 2
+      const d2 = (nx - sx) * (nx - sx) + (ny - sy) * (ny - sy)
+      if (d2 < bestD2) { bestD2 = d2; best = n }
+    }
+    return best
+  }
+
+  private onPointerDown = (e: PointerEvent) => {
+    if (e.button !== 0 && e.button !== 1) return
+    const n = e.button === 0 ? this.hitTest(e.clientX, e.clientY) : null
+    this.drag.pointerId = e.pointerId
+    this.drag.moved = false
+    this.drag.startX = e.clientX
+    this.drag.startY = e.clientY
+    this.drag.camX = this.cam.x
+    this.drag.camY = this.cam.y
+    if (n) {
+      this.drag.mode = 'node'
+      this.drag.nodeSha = n.sha
+      this.drag.nodeOrigX = n.bx
+      this.drag.nodeOrigY = n.by
+      this.drag.baseDx = n.x - n.bx
+      this.drag.baseDy = n.y - n.by
+    } else {
+      this.drag.mode = 'pan'
+    }
+    this.stage.style.cursor = 'grabbing'
+  }
+
+  private onPointerMove = (e: PointerEvent) => {
+    if (this.drag.mode !== '') {
+      const dx = e.clientX - this.drag.startX
+      const dy = e.clientY - this.drag.startY
+      if (!this.drag.moved && Math.hypot(dx, dy) > 4) {
+        this.drag.moved = true
+        this.stage.setPointerCapture(e.pointerId)
+      }
+      if (!this.drag.moved) return
+
+      if (this.drag.mode === 'pan') {
+        this.cam.x = this.drag.camX - dx / this.cam.scale
+        this.cam.y = this.drag.camY - dy / this.cam.scale
+        this.cb.onCameraChange?.(this.cam)
+        this.requestDraw(true, true)
+      } else if (this.drag.mode === 'node' && this.layout) {
+        const idx = this.layout.bySha.get(this.drag.nodeSha)
+        if (idx !== undefined) {
+          const n = this.layout.nodes[idx]
+          n.x = n.bx + this.drag.baseDx + dx / this.cam.scale
+          n.y = n.by + this.drag.baseDy + dy / this.cam.scale
+          this.offsets.set(n.sha, { dx: n.x - n.bx, dy: n.y - n.by })
+          this.requestDraw(true, true)
+        }
+      }
+      return
+    }
+    // 非拖拽 hover
+    const n = this.hitTest(e.clientX, e.clientY)
+    const sha = n ? n.sha : null
+    this.stage.style.cursor = sha ? 'pointer' : 'grab'
+    if (sha !== this.hoverSha) {
+      this.hoverSha = sha
+      this.cb.onHoverChange?.(sha)
+      this.requestDraw(false, true)
+    }
+  }
+
+  private onPointerUp = (e: PointerEvent) => {
+    if (this.drag.mode === '') return
+    const wasMoved = this.drag.moved
+    const mode = this.drag.mode
+    const sha = this.drag.nodeSha
+    this.drag.mode = ''
+    this.stage.style.cursor = 'grab'
+    if (this.stage.hasPointerCapture(e.pointerId)) this.stage.releasePointerCapture(e.pointerId)
+    if (!wasMoved && e.button === 0) {
+      const n = mode === 'node' ? sha : this.hitTest(e.clientX, e.clientY)?.sha ?? null
+      if (n) this.cb.onNodeClick?.(n, e.shiftKey || e.ctrlKey || e.metaKey)
+    }
+  }
+
+  private onPointerLeave = () => {
+    if (this.drag.mode === '') {
+      this.hoverSha = null
+      this.cb.onHoverChange?.(null)
+      this.requestDraw(false, true)
+    }
+  }
+
+  private onWheel = (e: WheelEvent) => {
+    e.preventDefault()
+    const rect = this.stage.getBoundingClientRect()
+    const sx = e.clientX - rect.left
+    const sy = e.clientY - rect.top
+    if (e.shiftKey) {
+      this.cam.x += (e.deltaY + e.deltaX) / this.cam.scale
+    } else {
+      const factor = Math.exp(-e.deltaY * 0.0014)
+      const nextScale = Math.min(3.5, Math.max(0.06, this.cam.scale * factor))
+      // 以鼠标位置为中心缩放
+      const wx = (sx - this.view.width / 2) / this.cam.scale + this.cam.x
+      const wy = (sy - this.view.height / 2) / this.cam.scale + this.cam.y
+      this.cam.scale = nextScale
+      this.cam.x = wx - (sx - this.view.width / 2) / nextScale
+      this.cam.y = wy - (sy - this.view.height / 2) / nextScale
+    }
+    this.cb.onCameraChange?.(this.cam)
+    this.requestDraw(true, true)
+  }
+
+  private onDblClick = (e: MouseEvent) => {
+    const n = this.hitTest(e.clientX, e.clientY)
+    if (n) this.focusSha(n.sha, 1)
+  }
+}
+
