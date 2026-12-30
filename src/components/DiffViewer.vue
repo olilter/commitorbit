@@ -1,28 +1,30 @@
 <template>
-  <div class="dv-wrap">
+  <div ref="rootRef" class="dv-wrap" :class="{ compact }">
     <div v-if="loading" class="dv-state">正在计算行级 Diff…</div>
     <div v-else-if="error" class="dv-error">{{ error }}</div>
     <template v-else-if="diff">
-      <div class="dv-toolbar">
-        <div class="dv-summary">
-          <span class="mono">{{ diff.totalFiles }} 个文件</span>
-          <span class="dv-add mono">+{{ diff.additions }}</span>
-          <span class="dv-del mono">-{{ diff.deletions }}</span>
+      <template v-if="!compact">
+        <div class="dv-toolbar">
+          <div class="dv-summary">
+            <span class="mono">{{ diff.totalFiles }} 个文件</span>
+            <span class="dv-add mono">+{{ diff.additions }}</span>
+            <span class="dv-del mono">-{{ diff.deletions }}</span>
+          </div>
+          <div class="spacer"></div>
+          <button class="dv-mini" :disabled="!hasExpandable" @click="expandAll">展开</button>
+          <button class="dv-mini" @click="collapseAll">折叠</button>
         </div>
-        <div class="spacer"></div>
-        <button class="dv-mini" :disabled="!hasExpandable" @click="expandAll">展开</button>
-        <button class="dv-mini" @click="collapseAll">折叠</button>
-      </div>
-      <div class="dv-range mono" :title="diff.baseLabel + ' → ' + diff.headLabel">
-        {{ diff.baseLabel }} → {{ diff.headLabel }}
-      </div>
+        <div class="dv-range mono" :title="diff.baseLabel + ' → ' + diff.headLabel">
+          {{ diff.baseLabel }} → {{ diff.headLabel }}
+        </div>
+      </template>
 
       <div v-if="diff.truncated" class="dv-notice">
         差异规模较大，已限制单次展示的文件数 / 正文字节预算；可折叠后逐个展开文件查看。
       </div>
-      <div v-if="expandNotice" class="dv-notice">{{ expandNotice }}</div>
+      <div v-if="!compact && expandNotice" class="dv-notice">{{ expandNotice }}</div>
 
-      <details v-if="diff.untrackedFiles?.length" class="dv-untracked">
+      <details v-if="!compact && diff.untrackedFiles?.length" class="dv-untracked">
         <summary class="mono">未跟踪文件（{{ diff.untrackedFiles.length }}）— 尚未被 Git 跟踪，不计入行级 diff</summary>
         <div class="dv-untracked-list mono">
           <div v-for="p in diff.untrackedFiles" :key="p" class="dv-untracked-item">{{ p }}</div>
@@ -30,11 +32,11 @@
       </details>
 
       <div v-if="!diff.files.length && !diff.untrackedFiles?.length" class="dv-empty">
-        两个对比目标没有文件差异（树内容完全一致）。
+        两侧相对共同祖先没有文本文件差异（可能是二进制或纯元数据变更）。
       </div>
 
       <div v-for="f in diff.files" :key="f.path" class="dv-file">
-        <div class="dv-file-head" @click="toggleFile(f.path)">
+        <div v-if="!compact" class="dv-file-head" @click="toggleFile(f.path)">
           <span class="dv-caret mono">{{ expanded.has(f.path) ? '▾' : '▸' }}</span>
           <span class="dv-tag" :class="'dvt-' + f.changeType.toLowerCase()">{{ changeTypeLabel(f.changeType) }}</span>
           <span class="dv-path mono" :title="f.oldPath ? f.oldPath + ' → ' + f.path : f.path">
@@ -42,8 +44,11 @@
           </span>
           <span class="dv-stats mono"><b class="dv-add">+{{ f.additions }}</b> <b class="dv-del">-{{ f.deletions }}</b></span>
         </div>
+        <div v-else-if="diff.files.length > 1" class="dv-compact-head mono">
+          {{ f.path }} <span class="dv-add">+{{ f.additions }}</span>/<span class="dv-del">-{{ f.deletions }}</span>
+        </div>
 
-        <div v-if="expanded.has(f.path)" class="dv-file-body">
+        <div v-if="isExpanded(f)" class="dv-file-body">
           <div v-if="f.isBinary" class="dv-note-box mono">二进制文件差异（无法按文本行展示）</div>
           <div v-else-if="!f.patch && (f.additions || f.deletions)" class="dv-note-box">
             该文件补丁超出单次预览预算，已省略行级正文（统计 +{{ f.additions }} / -{{ f.deletions }} 仍为准确值）。
@@ -61,7 +66,7 @@
                       v-for="(ln, li) in h.lines"
                       :key="li"
                       class="dv-line"
-                      :class="{ 'dl-add': ln.type === 'ADD', 'dl-del': ln.type === 'DELETE', 'dl-meta': ln.type === 'META' }"
+                      :class="rowClass(ln)"
                     >
                       <td class="ln mono">{{ ln.oldLine ?? '' }}</td>
                       <td class="ln mono">{{ ln.newLine ?? '' }}</td>
@@ -81,15 +86,22 @@
 </template>
 
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
-import type { DiffFile, DiffResult } from '../core/types'
-import { changeTypeLabel, parseUnifiedHunks, type DiffHunk } from '../core/diff'
+import { computed, nextTick, ref, watch } from 'vue'
+import type { DiffFile, DiffJumpTarget, DiffResult } from '../core/types'
+import { changeTypeLabel, parseUnifiedHunks, type DiffHunk, type DiffLine } from '../core/diff'
 
 const props = defineProps<{
   diff: DiffResult | null
   loading?: boolean
   error?: string
+  /** M4-B 紧凑模式：单文件直接展开正文并隐藏工具条 */
+  compact?: boolean
+  highlightOldRanges?: [number, number][]
+  highlightNewRanges?: [number, number][]
+  jumpTarget?: DiffJumpTarget | null
 }>()
+
+const rootRef = ref<HTMLDivElement | null>(null)
 
 // WeakMap 以文件对象身份缓存解析结果，切换 diff 后旧对象被自然回收，不占长期内存
 const hunkCache = new WeakMap<DiffFile, DiffHunk[]>()
@@ -137,6 +149,53 @@ watch(() => props.diff, (d) => {
   expanded.value = defaultExpanded(d)
   expandNotice.value = ''
 }, { immediate: true })
+
+function isExpanded(f: DiffFile): boolean {
+  if (props.compact && props.diff?.files.length === 1) return true
+  return expanded.value.has(f.path)
+}
+
+function inRanges(val: number | null, ranges?: [number, number][]): boolean {
+  if (val === null || !ranges || !ranges.length) return false
+  for (const [s, e] of ranges) if (val >= s && val <= e) return true
+  return false
+}
+
+function isJumpLine(ln: DiffLine): boolean {
+  const jt = props.jumpTarget
+  if (!jt) return false
+  if (jt.newLine != null && ln.newLine === jt.newLine) return true
+  if (jt.oldLine != null && ln.oldLine === jt.oldLine) return true
+  return false
+}
+
+function rowClass(ln: DiffLine): Record<string, boolean> {
+  const isNewHl = ln.type === 'ADD' && inRanges(ln.newLine, props.highlightNewRanges)
+  const isOldHl = ln.type !== 'ADD' && inRanges(ln.oldLine, props.highlightOldRanges)
+  return {
+    'dl-add': ln.type === 'ADD',
+    'dl-del': ln.type === 'DELETE',
+    'dl-meta': ln.type === 'META',
+    'dv-hl-new': isNewHl,
+    'dv-hl-old': isOldHl,
+    'dv-jump-row': isJumpLine(ln)
+  }
+}
+
+watch(() => props.jumpTarget?.seq, async (seq) => {
+  const jt = props.jumpTarget
+  if (!seq || !jt || !props.diff) return
+  // 先确保包含目标行的文件处于展开状态
+  const next = new Set(expanded.value)
+  for (const f of props.diff.files) {
+    const hit = hunksOf(f).some(h => h.lines.some(ln => isJumpLine(ln)))
+    if (hit) next.add(f.path)
+  }
+  expanded.value = next
+  await nextTick()
+  const el = rootRef.value?.querySelector('tr.dv-jump-row') as HTMLElement | null
+  el?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+})
 
 function toggleFile(path: string) {
   const next = new Set(expanded.value)
@@ -240,4 +299,11 @@ function collapseAll() {
 .dl-del .sign, .dl-del .code { color: #ffc1bd; }
 .dl-meta { background: rgba(255, 255, 255, 0.03); }
 .dl-meta .code { color: #64748b; font-style: italic; }
+.dv-wrap.compact { margin-top: 0; gap: 4px; }
+.dv-compact-head { padding: 4px 8px; font-size: 10.5px; color: #94a3b8; background: #131822; border-top: 1px solid #232a3a; }
+.dv-line.dv-hl-old { box-shadow: inset 3px 0 0 #fbbf24; }
+.dv-line.dv-hl-old .code { background: rgba(251, 191, 36, 0.1); }
+.dv-line.dv-hl-new { box-shadow: inset 3px 0 0 #2bb8a8; }
+.dv-line.dv-hl-new .code { background: rgba(43, 184, 168, 0.14); }
+.dv-line.dv-jump-row .code { outline: 1px solid rgba(248, 250, 252, 0.75); background: rgba(248, 250, 252, 0.12); }
 </style>

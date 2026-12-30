@@ -11,6 +11,7 @@
     "typecheck": "vue-tsc --noEmit",
     "test:layout": "node --experimental-strip-types scripts/bench-layout.mjs",
     "test:m2": "node --experimental-strip-types scripts/test-m2.mjs",
+    "test:m4": "node --experimental-strip-types scripts/test-m4.mjs",
     "icons": "node scripts/gen-icon.mjs",
     "exe:debug": "tauri build --debug --no-bundle"
   },

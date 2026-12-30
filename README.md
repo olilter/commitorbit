@@ -10,13 +10,16 @@
 Vue 3 + Pinia (UI / 选区 / 面板状态，shallowRef + markRaw 隔离大数据)
         │  Tauri IPC Commands（graph.rs / git_cli.rs）+ Event（repo-changed）
 Rust 核心
-  ├─ graph.rs：gix 打开仓库，枚举 refs/HEAD/stash reflog，DateOrder 严格拓扑遍历，offset 分页与增量刷新
+  ├─ graph.rs：gix 打开仓库，枚举 refs/HEAD/stash reflog，DateOrder 严格拓扑遍历，offset 分页与增量刷新、AppState
   ├─ git_cli.rs：git diff 行级补丁与增删行数、status 工作区扫描、merge-tree 三方合并预检（后台 spawn_blocking）
+  ├─ ops.rs：本地写操作（branch/tag/switch）、内存 Undo CAS 栈、find_conflict_commits 与安全子进程执行器
+  ├─ attribution.rs：M4 纯本地只读归因（analyze_divergence 分叉归因、get_file_conflict_sides 单文件两侧 Diff）
   └─ watcher.rs：notify 监听 .git（过滤 objects/logs/lock 噪音，350ms 防抖）推送 repo-changed
 前端星轨引擎
   ├─ src/core/layout.ts   纯函数泳道布局（翻页 append-only；虚拟节点独立分配槽位不污染 lanes）
   ├─ src/core/refresh.ts  工作区/Stash 虚拟提交合成与合并排序（纯函数，子先父后）
   ├─ src/core/diff.ts     unified diff → hunks/带行号行结构（纯函数）
+  ├─ src/core/conflict.ts M4-B 冲突行号区间重叠归因纯函数（编辑块提取、重叠/紧邻判定、并查集合并去重与中文模板）
   ├─ src/core/viewport.ts 视口候选下标 O(1) 区间定位（利用主轴世界坐标线性关系）
   └─ src/render/GraphRenderer.ts  三层渲染器（脱离 Vue 响应式循环 + 关系弧徽章命中浮层）
        1. baseCanvas（固定视口尺寸）— 按颜色批量合并 Path 画边与圆点，缩放 LOD
@@ -56,9 +59,11 @@ npm run exe:debug
 ```powershell
 npm run test:layout        # 10 万布局耗时 / 严格拓扑校验 / 追加 5 万老节点零位移
 npm run test:m2            # M2 前插合并严格拓扑 / 镜头补偿屏幕零位移 / 虚拟节点 / Diff hunk 解析
+npm run test:m4            # M4-B 行号区间重叠 / 纯插入点 / 紧邻边界 / 传递簇合并去重纯函数测试
 npm run typecheck          # vue-tsc 类型检查
 cd src-tauri; $env:Path = "$env:USERPROFILE\.cargo\bin;$env:Path"; cargo test --lib
-# Rust 单测含：拓扑分页、Diff 行数与三方合并预检、工作区与 Stash、notify 防抖过滤、
+# Rust 单测（共 13 项）含：拓扑分页、Diff 行数与三方合并预检、工作区与 Stash、notify 防抖过滤、
+# M3 写操作/Undo CAS/冲突来源、M4 分叉归因与特殊文件名两侧 Diff，
 # 以及基于 Tauri mock runtime 的完整 IPC 参数序列化 + 外部 git 提交触发 repo-changed 事件验证
 ```
 
@@ -77,15 +82,19 @@ cd src-tauri; $env:Path = "$env:USERPROFILE\.cargo\bin;$env:Path"; cargo test --
 - **M2-C 未提交工作区与 Stash 虚拟节点入图**：`git status --porcelain` 扫描生成 HEAD 未来方向的 `UNCOMMITTED` 青色空心虚线环节点（一键查看全部/未暂存/已暂存 diff 与未跟踪列表）；枚举 `logs/refs/stash` 生成琥珀色 Stash 虚线节点挂到各自基提交。虚拟节点不占用真实 `lanes` 状态机，stash 内部 index 提交不污染主拓扑遍历。
 - **M2-D 三方合并冲突预检红绿弧**：`git merge-tree --write-tree --no-messages --name-only -z` 纯内存演练（`CREATE_NO_WINDOW`、不落盘、不改 index），支持分支下拉预检和双选 `将②合入①` / `将①合入②`。干净合并画绿色实线弧（`clean`），冲突画珊瑚红弧并标「N 个冲突文件」徽章；悬停徽章浮出冲突文件列表，点击徽章定位弧线中点，右侧常驻预检卡片可展开完整冲突列表并单独移除。
 
-## 路线图（纯本地路线：M3 → M4）
+## 已实现（M3 里程碑：本地 Git 写操作闭环与安全网）
+- **M3-A 本地分支 / 标签创建与检出（`ops.rs` + `BranchPanel.vue`）**：顶栏「分支」面板列出本地分支一键切换（`git switch`），支持新建分支（`git branch` / `git switch -c`，起点默认 HEAD 或当前选中提交）、轻量/附注标签（`git tag` / `git tag -a -m`）与标签/提交的游离 HEAD 检出（带中文解释）。子进程统一关闭 stdin、`GIT_TERMINAL_PROMPT=0`、`GIT_EDITOR=true`、Windows 隐藏窗口、超时 kill；分支/tag 名走 `git check-ref-format` 并拒绝 `-` 开头防参数注入。切分支若会覆盖未提交修改，解析 Git stderr 返回结构化 `OpsError { code: 'WORKTREE_DIRTY_CONFLICT', files, message }` 并内联展示文件列表，**绝不使用 `-f` 强切**；`.lock` 冲突友好提示、不自动删锁文件；写成功后立即主动 `refresh_repository` 刷新星轨。写操作仅在已打开的本地真实仓库会话中可用，压测模式下禁用。
+- **M3-B 全局 Undo 安全快照**：内存撤销栈（每仓库上限 50 条、重启清空，只撤销 CommitOrbit 自己发起的写操作，不承诺撤销外部终端命令）。顶栏「撤销 ↩」按钮与 tooltip 显示下一次将撤销的操作。检出回退使用 `git switch` 切回原分支（或游离前的 commit），会丢改动的脏工作区直接拒绝且文件保持原样（**绝不 `git reset --hard`**，失败保留栈顶可重试）；新建分支/标签回退使用 `git update-ref -d <ref> <expectedNewOid>` 原子 CAS 删除。若分支在你操作后被外部新提交推进，`git update-ref` 期望值校验（`CAS_CONFLICT`）会拒绝回退、保留外部新提交，并将过期记录移出栈避免卡死后续撤销。
+- **M3-C 冲突前路径高亮**：合并预检卡片在存在冲突文件时提供「高亮冲突来源提交」按钮。后端 `find_conflict_commits` 计算 `merge-base` 并用 `git rev-list -n 5000 <mergeBase>..<sha> -- <files>`（文件参数全在 `--` 后、上限 200 个、防 NUL）找出两侧各自改过这些文件的提交。`GraphRenderer` 只遍历当前视口可见候选节点（O(visible)）为源分支侧画珊瑚红加粗外环、目标分支侧画琥珀外环，同时淡化未命中节点与标签、优先分配命中节点的标签槽位；支持一键清除、定位并查看某个来源提交的 Diff，翻页加载更多或实时刷新后高亮自动保持。
+
+## 已实现（M4 里程碑：本地分叉与冲突行级归因）
+
+- **M4-A 分叉归因视图（为什么这两个分支岔开了）**：双选任意两个真实提交/分支头自动分析，也可在预检卡片点「分析分叉归因」。后端 `analyze_divergence` 计算 merge-base、`rev-list --count` 精确计数与最多 5000 条独有提交列表（无共同祖先的 unrelated histories 明确提示不报错）。右栏归因卡展示可点击聚焦的共同祖先、A/B 各自独有提交统计与分批列表（点击任意提交直接看其说明与行级 Diff，不冲掉归因卡），并智能提示「一侧已完全包含在另一侧」。星轨上高亮 A 侧孔雀青与 B 侧琥珀两条分叉链路及亮白双环共同祖先、淡化无关主干；所有绘制仅遍历视口可见候选节点（O(visible)），翻页后自动保持。
+- **M4-B 冲突行级归因（到底哪几行撞车了）**：在预检卡展开冲突文件列表，点击任一文件即可打开双栏行级归因（自动加宽右栏，全部基于 git 数据的确定性算法，零 AI 幻觉）。后端用 `git --literal-pathspecs diff` 分别取 `merge-base→目标分支` 与 `merge-base→源分支` 的单文件 patch；前端纯函数 `analyzeConflictOverlap` 抽出连续编辑块映射回原文件行号区间，区分**区间重叠**（含同点纯插入、插入落入对方删除/修改区内部）与**紧邻边界提示**，用并查集合并传递相交的冲突簇避免重复计行数，生成模板化中文说明（如「两侧都修改了原文件第 42–58 行：目标分支改了 +12/-8 行，源分支改了 +5/-3 行」）与估算合并后行位置。下方并排两栏复用紧凑模式 `DiffViewer` 渲染两侧 hunk、用青色/琥珀左线框高亮重叠改动行，点击区间卡片按钮直接平滑滚动并高亮对应代码行。
+
+## 路线图状态
 
 > **产品原则**：CommitOrbit 始终是**纯本地、零外部服务依赖的轻量单文件桌面工具**（双击 EXE 即用，不要求联网或运行其他服务）。
-> 原「对接 CodeHub 云端 API 拉取 PR」与「接入 Ollama 本地大模型解释冲突」方案已于 2026-12-31 **明确废弃**：前者会把两个独立项目的版本与鉴权耦合在一起，违背本地工具定位；后者需要数 GB 模型与显存/内存开销，与轻量目标冲突，且生成式建议对 Git 初学者有误判风险。「为什么会冲突」改由**确定性本地算法**回答。
-
-- **M3：本地 Git 写操作闭环与安全网（下一步优先实现）**
-  - **本地分支 / 标签创建与分支检出**：后台线程执行 `git switch` / `git branch` / `git tag`，做分支名合法性校验与防参数注入；妥善处理 `.lock` 占用、hooks 输出与未提交改动覆盖保护，错误信息可读；写操作后星轨自动刷新。
-  - **全局 Undo 快照**：记录 CommitOrbit 发起的写操作前的引用/HEAD 状态，支持一键安全回退（分支指针回退采用 `git update-ref <ref> <old> <expectedNew>` 带旧值校验的 CAS 方式，防止覆盖外部新提交；检出回退先检查工作区安全，**绝不粗暴 `git reset --hard`**）。
-  - **冲突前路径高亮**：合并预检出现冲突文件时，一键高亮两条分支自 merge-base 以来**改动了这些冲突文件的提交节点**，一眼定位是谁的哪几个提交引入了冲突。
-- **M4：本地分叉与冲突行级归因（纯算法，不用 AI）**
-  - **分叉归因视图**：双选任意两个分支/提交，计算共同祖先 merge-base 并在星轨上高亮两条分叉路径、虚化无关主干，给出 ahead/behind 独有提交统计与列表。
-  - **冲突行级归因**：基于 `preview_merge` 的冲突文件列表与两侧相对 merge-base 的 Diff hunk，用本地行号区间重叠算法精确指出「哪个文件的哪几行被两边同时修改」，点击直接跳转 `DiffViewer` 对应 hunk 代码行。
+> 原「对接 CodeHub 云端 API 拉取 PR」与「接入 Ollama 本地大模型解释冲突」方案已于 2026-12-31 **明确废弃**。「为什么会分叉 / 为什么会冲突」全部改由**确定性本地算法**回答。
+>
+> **截至 2026-12-31，规划中的 M1 → M2 → M3 → M4 四个里程碑已全部实现并通过验收**（build / test:layout / test:m2 / test:m4 / cargo test 13 项 / 单文件 Debug EXE 打包全绿）。

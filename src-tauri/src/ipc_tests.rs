@@ -68,6 +68,14 @@ fn ipc_commands_and_git_watch_event_end_to_end() {
             crate::git_cli::get_worktree_diff,
             crate::git_cli::get_stash_diff,
             crate::git_cli::preview_merge,
+            crate::ops::create_branch,
+            crate::ops::switch_branch,
+            crate::ops::create_tag,
+            crate::ops::list_undo_stack,
+            crate::ops::undo_last,
+            crate::ops::find_conflict_commits,
+            crate::attribution::analyze_divergence,
+            crate::attribution::get_file_conflict_sides,
             crate::watcher::stop_repository_watch
         ])
         .build(tauri::test::mock_context(tauri::test::noop_assets()))
@@ -145,6 +153,44 @@ fn ipc_commands_and_git_watch_event_end_to_end() {
     assert_eq!(prev_conflict["conflictCount"].as_u64(), Some(1));
     assert_eq!(prev_conflict["conflictFiles"][0].as_str(), Some("code.rs"));
 
+    // M3-C：find_conflict_commits camelCase conflictFiles 列表查询，精确返回两侧改冲突文件的提交
+    let feat_sha = page["commits"].as_array().unwrap().iter()
+        .find(|c| c["subject"] == "feat change").unwrap()["sha"].as_str().unwrap().to_string();
+    let main_sha = page["commits"].as_array().unwrap().iter()
+        .find(|c| c["subject"] == "main change").unwrap()["sha"].as_str().unwrap().to_string();
+    let cc = invoke(
+        "find_conflict_commits",
+        json!({ "path": repo_path, "target": "main", "source": "feat", "files": ["code.rs"] }),
+    )
+    .expect("find_conflict_commits");
+    assert_eq!(cc["sourceShas"].as_array().unwrap().len(), 1);
+    assert_eq!(cc["sourceShas"][0].as_str(), Some(feat_sha.as_str()));
+    assert_eq!(cc["targetShas"][0].as_str(), Some(main_sha.as_str()));
+    assert!(cc["mergeBase"].as_str().unwrap().len() == 40);
+
+    // M4-A IPC：analyze_divergence camelCase 返回 mergeBaseSha / aheadShas / behindShas / aheadCount / behindCount
+    let div = invoke(
+        "analyze_divergence",
+        json!({ "path": repo_path, "a": "main", "b": "feat" }),
+    )
+    .expect("analyze_divergence");
+    assert_eq!(div["aheadCount"].as_u64(), Some(1));
+    assert_eq!(div["behindCount"].as_u64(), Some(1));
+    assert_eq!(div["aheadShas"].as_array().unwrap().len(), 1);
+    assert_eq!(div["behindShas"].as_array().unwrap().len(), 1);
+    assert_eq!(div["mergeBaseSha"].as_str().unwrap().len(), 40);
+
+    // M4-B IPC：get_file_conflict_sides camelCase 返回 targetSide / sourceSide / mergeBase
+    let fcs = invoke(
+        "get_file_conflict_sides",
+        json!({ "path": repo_path, "base": null, "target": "main", "source": "feat", "file": "code.rs" }),
+    )
+    .expect("get_file_conflict_sides");
+    assert_eq!(fcs["file"].as_str(), Some("code.rs"));
+    assert_eq!(fcs["mergeBase"].as_str().unwrap().len(), 40);
+    assert!(fcs["targetSide"]["patch"].as_str().unwrap().contains("println!(\"main\")"));
+    assert!(fcs["sourceSide"]["patch"].as_str().unwrap().contains("println!(\"feat\")"));
+
     run_git(&dir, &["checkout", "-qb", "clean-add", "main"]);
     fs::write(dir.join("only-new.txt"), "hello\n").unwrap();
     run_git(&dir, &["add", "only-new.txt"]);
@@ -164,6 +210,64 @@ fn ipc_commands_and_git_watch_event_end_to_end() {
     assert_eq!(added.len(), 1, "外部提交 clean-add 后新增 1 个提交");
     assert!(refreshed["totalCount"].as_u64().unwrap() >= 4);
 
+    // 7) M3 写命令：未 open 仓库路径拒绝执行；已打开仓库 camelCase 参数序列化正常
+    // 注：dir 已 open；另用一个未 open 的临时路径测试会话守卫
+    let unopened_dir = std::env::temp_dir().join(format!("co-ipc-unopened-{}-{nanos}", std::process::id()));
+    fs::create_dir_all(&unopened_dir).unwrap();
+    run_git(&unopened_dir, &["init", "-q", "-b", "main"]);
+    let unopened_path = unopened_dir.to_string_lossy().to_string();
+    let denied = invoke(
+        "create_branch",
+        json!({ "path": unopened_path, "name": "blocked-br", "checkout": true }),
+    )
+    .expect_err("未打开会话必须拒绝分支写操作");
+    assert_eq!(denied["code"].as_str(), Some("SESSION_NOT_FOUND"), "结构化 OpsError 序列化: {denied}");
+    let _ = fs::remove_dir_all(&unopened_dir);
+
+    // 用另一个干净临时仓库验证 camelCase startPoint / targetSha / detach
+    let ops_dir = std::env::temp_dir().join(format!("co-ipc-ops-{}-{nanos}", std::process::id()));
+    fs::create_dir_all(&ops_dir).unwrap();
+    run_git(&ops_dir, &["init", "-q", "-b", "main"]);
+    run_git(&ops_dir, &["config", "user.email", "t@t"]);
+    run_git(&ops_dir, &["config", "user.name", "t"]);
+    run_git(&ops_dir, &["config", "core.autocrlf", "false"]);
+    fs::write(ops_dir.join("f.txt"), "v1\n").unwrap();
+    run_git(&ops_dir, &["add", "f.txt"]);
+    run_git(&ops_dir, &["commit", "-qm", "init"]);
+    let ops_path = ops_dir.to_string_lossy().to_string();
+    let opened_ops = invoke("open_repository", json!({ "path": ops_path })).expect("open ops repo");
+    let base_sha = opened_ops[0]["headSha"].as_str().unwrap().to_string();
+
+    let created = invoke(
+        "create_branch",
+        json!({ "path": ops_path, "name": "feature/ipc", "startPoint": base_sha, "checkout": true }),
+    )
+    .expect("create_branch camelCase");
+    assert_eq!(created["headBranch"].as_str(), Some("feature/ipc"));
+
+    let tagged = invoke(
+        "create_tag",
+        json!({ "path": ops_path, "name": "v0.1", "targetSha": base_sha, "message": "ipc tag" }),
+    )
+    .expect("create_tag camelCase");
+    assert!(tagged["refs"].as_array().unwrap().iter().any(|r| r["name"] == "v0.1" && r["kind"] == "tag"));
+
+    let detached = invoke(
+        "switch_branch",
+        json!({ "path": ops_path, "name": "v0.1", "detach": true }),
+    )
+    .expect("switch_branch detach=true");
+    assert!(detached["headBranch"].is_null(), "tag detach 后 headBranch 为 null");
+    assert!(detached["headSha"].as_str().is_some());
+
+    // M3-B IPC：list_undo_stack 返回 camelCase 字段且栈顶在前；undo_last 切回游离前所在分支
+    let ustack = invoke("list_undo_stack", json!({ "path": ops_path })).expect("list_undo_stack");
+    let uarr = ustack.as_array().expect("undo stack array");
+    assert!(uarr.len() >= 3, "应至少有 branch/tag/detach 三条记录: {ustack}");
+    assert!(uarr[0].get("prevHeadRef").is_some(), "UndoEntry camelCase prevHeadRef");
+    let undone = invoke("undo_last", json!({ "path": ops_path })).expect("undo_last detach");
+    assert_eq!(undone["headBranch"].as_str(), Some("feature/ipc"));
+
     // 收尾：停止监听并清理临时目录
     app.unlisten(listener_id);
     let _ = invoke("stop_repository_watch", json!({}));
@@ -171,4 +275,5 @@ fn ipc_commands_and_git_watch_event_end_to_end() {
     drop(app);
     std::thread::sleep(Duration::from_millis(200));
     let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&ops_dir);
 }

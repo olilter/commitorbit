@@ -5,12 +5,16 @@ import type {
   CommitDetail,
   CompactCommit,
   DiffResult,
+  DivergenceResult,
+  FileConflictSides,
   MergePreview,
   RefInfo,
   RelationLink,
   RepoInfo,
+  UndoEntry,
   WorktreeOverview
 } from '../core/types'
+import { analyzeConflictOverlap, type ConflictLineAnalysis } from '../core/conflict'
 import {
   appendLayout,
   applyOffsets,
@@ -27,19 +31,28 @@ import {
 } from '../core/refresh'
 import { generateBenchmark } from '../core/benchmark'
 import {
+  analyzeDivergence,
   compareCommits,
+  createBranch,
+  createTag,
   fetchCommitDetail,
   fetchCommitDiff,
   fetchGraphPage,
   fetchStashDiff,
   fetchWorktreeDiff,
   fetchWorktreeOverview,
+  findConflictCommits,
+  formatIpcError,
+  getFileConflictSides,
   isTauriRuntime,
   listenRepoChanged,
+  listUndoStack,
   openLocalRepository,
   previewMerge,
   refreshRepository,
-  stopRepositoryWatch
+  stopRepositoryWatch,
+  switchBranch,
+  undoLast
 } from '../services/git'
 
 export type WorktreeScope = 'all' | 'unstaged' | 'staged'
@@ -107,6 +120,42 @@ export const useGraphStore = defineStore('graph', () => {
   const mergeTargetBranch = ref('')
   const mergeSourceBranch = ref('')
 
+  // M3 本地写操作状态（按钮 loading、防重复点击、非阻塞结果提示）
+  const opsBusy = ref(false)
+  const opsNotice = ref('')
+  const opsError = ref('')
+  const undoStack = shallowRef<UndoEntry[]>([])
+
+  // M3-C 冲突来源高亮：大 Set 用 markRaw 非深响应式保存，通过 highlightVersion 轻量通知渲染器
+  const highlightSourceSet = markRaw(new Set<string>())
+  const highlightTargetSet = markRaw(new Set<string>())
+  const highlightVersion = ref(0)
+  const highlightLoadingKey = ref<string | null>(null)
+  const highlightMeta = shallowRef<{
+    key: string
+    sourceLabel: string
+    targetLabel: string
+    mergeBase: string
+  } | null>(null)
+  let hlReqSeq = 0
+
+  // M4-A 分叉归因（独立于当前选区持久展示，点击归因列表中的提交不会把卡片冲掉）
+  const divergence = shallowRef<(DivergenceResult & { aLabel: string; bLabel: string }) | null>(null)
+  const divergenceLoading = ref(false)
+  const divergenceError = ref('')
+  const divergenceASet = markRaw(new Set<string>())
+  const divergenceBSet = markRaw(new Set<string>())
+  let divReqSeq = 0
+
+  // M4-B 单文件冲突行级归因
+  const fileConflictSides = shallowRef<FileConflictSides | null>(null)
+  const fileConflictAnalysis = shallowRef<ConflictLineAnalysis | null>(null)
+  const fileConflictLoading = ref(false)
+  const fileConflictError = ref('')
+  const fileConflictKey = ref('')
+  const fileConflictSeqToken = ref(0)
+  let fcReqSeq = 0
+
   // 非响应式内部句柄
   let unlistenFn: UnlistenFn | null = null
   let refreshTimer: ReturnType<typeof setTimeout> | null = null
@@ -140,6 +189,36 @@ export const useGraphStore = defineStore('graph', () => {
     if (virtualSelectedKind.value !== 'stash') return null
     const sha = selectedShas.value[0]
     return stashes.value.find(s => s.virtualSha === sha) || null
+  })
+
+  const conflictHighlightSummary = computed(() => {
+    void highlightVersion.value
+    void version.value // 翻页 / 刷新增加已加载提交后，自动重算已命中数
+    const meta = highlightMeta.value
+    if (!meta) return null
+    let loadedSource = 0
+    for (const s of highlightSourceSet) if (commitMap.has(s)) loadedSource++
+    let loadedTarget = 0
+    for (const s of highlightTargetSet) if (commitMap.has(s)) loadedTarget++
+    const sourceTotal = highlightSourceSet.size
+    const targetTotal = highlightTargetSet.size
+    return {
+      ...meta,
+      sourceTotal,
+      targetTotal,
+      loadedSource,
+      loadedTarget,
+      total: sourceTotal + targetTotal,
+      loadedTotal: loadedSource + loadedTarget
+    }
+  })
+
+  const firstLoadedHighlightSha = computed(() => {
+    void highlightVersion.value
+    void version.value
+    for (const s of highlightSourceSet) if (commitMap.has(s)) return s
+    for (const s of highlightTargetSet) if (commitMap.has(s)) return s
+    return null
   })
 
   function bump() { version.value++ }
@@ -344,6 +423,8 @@ export const useGraphStore = defineStore('graph', () => {
         compareDiffError.value = '工作区 / Stash 虚拟节点不支持双选对比，请单击选中其中一个查看其行级 Diff。'
         return
       }
+      // M4-A：双选两个真实提交时自动计算分叉归因（不抢占相机视角）
+      void runDivergenceFor(sel[0], sel[1])
       await loadCompareDiff()
     } else {
       activeDiff.value = null
@@ -457,6 +538,12 @@ export const useGraphStore = defineStore('graph', () => {
         compareDiff.value = null
         autoSyncCount.value = 0
         lastSyncText.value = ''
+        opsNotice.value = ''
+        opsError.value = ''
+        undoStack.value = []
+        clearConflictHighlight()
+        clearDivergenceHighlight()
+        closeFileConflictAttribution()
       }
       const t0 = performance.now()
       const ds = generateBenchmark(count)
@@ -531,6 +618,12 @@ export const useGraphStore = defineStore('graph', () => {
       precheckResults.value = []
       autoSyncCount.value = 0
       lastSyncText.value = ''
+      opsNotice.value = ''
+      opsError.value = ''
+      undoStack.value = []
+      clearConflictHighlight()
+      clearDivergenceHighlight()
+      closeFileConflictAttribution()
       commitMap.clear()
       for (const c of page.commits) commitMap.set(c.sha, c)
 
@@ -546,6 +639,7 @@ export const useGraphStore = defineStore('graph', () => {
       syncLinks()
       resetToken.value++
       startListening()
+      void refreshUndoStack()
     } catch (e) {
       if (seq === openSeq) errorMsg.value = String(e)
     } finally {
@@ -745,15 +839,266 @@ export const useGraphStore = defineStore('graph', () => {
   }
 
   function removePrecheck(key: string) {
+    if (highlightMeta.value?.key === key) clearConflictHighlight()
+    if (fileConflictKey.value === key) closeFileConflictAttribution()
     precheckResults.value = markRaw(precheckResults.value.filter(x => x.key !== key))
     syncLinks()
     bump()
   }
 
   function clearPrechecks() {
+    clearConflictHighlight()
+    closeFileConflictAttribution()
     precheckResults.value = markRaw([])
     syncLinks()
     bump()
+  }
+
+  // ---------- M3-C 冲突来源提交高亮 ----------
+
+  function clearConflictHighlight() {
+    hlReqSeq++
+    highlightSourceSet.clear()
+    highlightTargetSet.clear()
+    highlightMeta.value = null
+    highlightLoadingKey.value = null
+    highlightVersion.value++
+  }
+
+  async function toggleConflictHighlight(item: PrecheckItem): Promise<void> {
+    if (highlightMeta.value?.key === item.key) {
+      clearConflictHighlight()
+      return
+    }
+    if (mode.value !== 'local' || !repoInfo.value) {
+      errorMsg.value = '请打开本地真实仓库后再定位冲突来源提交。'
+      return
+    }
+    if (!item.conflictFiles.length) {
+      errorMsg.value = '该预检没有可用的冲突文件列表，无法定位来源提交。'
+      return
+    }
+    if (highlightLoadingKey.value) return
+    const req = ++hlReqSeq
+    highlightLoadingKey.value = item.key
+    errorMsg.value = ''
+    const path = repoInfo.value.path
+    try {
+      const res = await findConflictCommits(path, item.targetSha, item.sourceSha, item.conflictFiles)
+      if (req !== hlReqSeq || mode.value !== 'local') return
+      clearDivergenceHighlight()
+      highlightSourceSet.clear()
+      for (const s of res.sourceShas) highlightSourceSet.add(s)
+      highlightTargetSet.clear()
+      for (const s of res.targetShas) highlightTargetSet.add(s)
+      highlightMeta.value = {
+        key: item.key,
+        sourceLabel: item.sourceLabel,
+        targetLabel: item.targetLabel,
+        mergeBase: res.mergeBase
+      }
+      highlightVersion.value++
+      // 若来源提交在已加载范围内，自动聚焦第一个来源提交方便立即查看
+      let firstSha: string | null = null
+      for (const s of res.sourceShas) if (commitMap.has(s)) { firstSha = s; break }
+      if (!firstSha) for (const s of res.targetShas) if (commitMap.has(s)) { firstSha = s; break }
+      if (firstSha) selectSingle(firstSha)
+    } catch (e) {
+      if (req === hlReqSeq) errorMsg.value = formatIpcError(e)
+    } finally {
+      if (req === hlReqSeq) highlightLoadingKey.value = null
+    }
+  }
+
+  // ---------- M3 本地写操作封装（写后立即主动刷新，不等 350ms 防抖） ----------
+
+  async function executeWriteOp(
+    task: (path: string) => Promise<RepoInfo>,
+    successText: (info: RepoInfo) => string
+  ): Promise<RepoInfo | null> {
+    if (mode.value !== 'local' || !repoInfo.value) {
+      opsError.value = '写操作仅在已打开的本地真实仓库中可用（压测模式下已禁用）。'
+      return null
+    }
+    if (opsBusy.value) return null
+    const repoPathStr = repoInfo.value.path
+    opsBusy.value = true
+    opsError.value = ''
+    opsNotice.value = ''
+    try {
+      const info = await task(repoPathStr)
+      if (mode.value === 'local' && sameRepoPath(repoPathStr, repoInfo.value?.path ?? '')) {
+        // 先立即用返回值同步 refs/HEAD，再主动 performRefresh 同步工作区虚拟节点与拓扑
+        repoInfo.value = info
+        refs.value = info.refs
+        await performRefresh(false)
+        opsNotice.value = successText(info)
+      }
+      await refreshUndoStack()
+      return info
+    } catch (e) {
+      opsError.value = formatIpcError(e)
+      // 外部改动或锁释放后同步一次工作区状态
+      void performRefresh(false)
+      void refreshUndoStack()
+      return null
+    } finally {
+      opsBusy.value = false
+    }
+  }
+
+  async function refreshUndoStack() {
+    if (mode.value !== 'local' || !repoInfo.value) {
+      undoStack.value = []
+      return
+    }
+    const path = repoInfo.value.path
+    try {
+      const list = await listUndoStack(path)
+      if (mode.value === 'local' && repoInfo.value && sameRepoPath(path, repoInfo.value.path)) {
+        undoStack.value = markRaw(list)
+      }
+    } catch {
+      // 非关键：保留上次读到的栈视图
+    }
+  }
+
+  async function runUndoLast(): Promise<RepoInfo | null> {
+    if (mode.value !== 'local' || !repoInfo.value || opsBusy.value) return null
+    const topLabel = undoStack.value[0]?.label || '上一步操作'
+    opsBusy.value = true
+    opsError.value = ''
+    opsNotice.value = ''
+    try {
+      const info = await undoLast(repoInfo.value.path)
+      if (mode.value === 'local') {
+        await performRefresh(false)
+        opsNotice.value = `已撤销：${topLabel}`
+      }
+      await refreshUndoStack()
+      return info
+    } catch (e) {
+      opsError.value = formatIpcError(e)
+      await refreshUndoStack()
+      void performRefresh(false)
+      return null
+    } finally {
+      opsBusy.value = false
+    }
+  }
+
+  async function runCreateBranch(name: string, startPoint: string | null, checkout: boolean): Promise<RepoInfo | null> {
+    const trimmedName = name.trim()
+    return executeWriteOp(
+      p => createBranch(p, trimmedName, startPoint?.trim() || null, checkout),
+      info => checkout
+        ? `已创建并切换到分支 ${trimmedName}`
+        : `已基于 ${startPoint?.trim() || 'HEAD'} 创建分支 ${trimmedName}（当前 HEAD：${info.headBranch || '游离'}）`
+    )
+  }
+
+  async function runSwitchBranch(name: string, detach = false): Promise<RepoInfo | null> {
+    const trimmedName = name.trim()
+    return executeWriteOp(
+      p => switchBranch(p, trimmedName, detach),
+      info => detach
+        ? `已游离 HEAD 检出到 ${trimmedName}（只看代码，切回任意本地分支即可恢复）`
+        : `已切换到分支 ${trimmedName}（HEAD ${info.headSha?.slice(0, 7) ?? ''}，可通过「撤销 ↩」切回）`
+    )
+  }
+
+  async function runCreateTag(name: string, targetSha: string, message?: string): Promise<RepoInfo | null> {
+    const trimmedName = name.trim()
+    return executeWriteOp(
+      p => createTag(p, trimmedName, targetSha.trim() || 'HEAD', message?.trim() || undefined),
+      () => `已创建标签 ${trimmedName}`
+    )
+  }
+
+  // ---------- M4-A 分叉归因 ----------
+
+  function clearDivergenceHighlight() {
+    divReqSeq++
+    divergenceASet.clear()
+    divergenceBSet.clear()
+    divergence.value = null
+    divergenceError.value = ''
+    divergenceLoading.value = false
+    highlightVersion.value++
+  }
+
+  async function runDivergenceFor(
+    aRev: string,
+    bRev: string,
+    aLabel?: string,
+    bLabel?: string
+  ): Promise<(DivergenceResult & { aLabel: string; bLabel: string }) | null> {
+    if (mode.value !== 'local' || !repoInfo.value) return null
+    if (isVirtualSha(aRev) || isVirtualSha(bRev)) return null
+    if (aRev === bRev) {
+      divergenceError.value = '两个选中点相同，不存在分叉；请选择不同分支或提交。'
+      return null
+    }
+    const req = ++divReqSeq
+    divergenceLoading.value = true
+    divergenceError.value = ''
+    const path = repoInfo.value.path
+    try {
+      const res = await analyzeDivergence(path, aRev, bRev)
+      if (req !== divReqSeq || mode.value !== 'local') return null
+      clearConflictHighlight()
+      divergenceASet.clear()
+      for (const s of res.aheadShas) divergenceASet.add(s)
+      divergenceBSet.clear()
+      for (const s of res.behindShas) divergenceBSet.add(s)
+      const aLbl = aLabel || branchLabelForSha(res.aSha, aRev.slice(0, 7))
+      const bLbl = bLabel || branchLabelForSha(res.bSha, bRev.slice(0, 7))
+      divergence.value = { ...res, aLabel: aLbl, bLabel: bLbl }
+      highlightVersion.value++
+      return divergence.value
+    } catch (e) {
+      if (req === divReqSeq) divergenceError.value = formatIpcError(e)
+      return null
+    } finally {
+      if (req === divReqSeq) divergenceLoading.value = false
+    }
+  }
+
+  // ---------- M4-B 冲突行级归因 ----------
+
+  function closeFileConflictAttribution() {
+    fcReqSeq++
+    fileConflictSides.value = null
+    fileConflictAnalysis.value = null
+    fileConflictLoading.value = false
+    fileConflictError.value = ''
+    fileConflictKey.value = ''
+  }
+
+  async function openFileConflictAttribution(item: PrecheckItem, file: string): Promise<boolean> {
+    if (mode.value !== 'local' || !repoInfo.value) return false
+    const req = ++fcReqSeq
+    fileConflictLoading.value = true
+    fileConflictError.value = ''
+    fileConflictKey.value = item.key
+    const path = repoInfo.value.path
+    try {
+      const sides = await getFileConflictSides(path, item.mergeBase ?? null, item.targetSha, item.sourceSha, file)
+      if (req !== fcReqSeq || mode.value !== 'local') return false
+      fileConflictSides.value = markRaw(sides)
+      fileConflictAnalysis.value = markRaw(analyzeConflictOverlap(sides.file, sides.targetSide.patch, sides.sourceSide.patch, {
+        mergeBase: sides.mergeBase,
+        targetLabel: item.targetLabel,
+        sourceLabel: item.sourceLabel
+      }))
+      fileConflictSeqToken.value++
+      return true
+    } catch (e) {
+      if (req === fcReqSeq) fileConflictError.value = formatIpcError(e)
+      return false
+    } finally {
+      if (req === fcReqSeq) fileConflictLoading.value = false
+    }
   }
 
   // 首次获取 store 时同步生成默认 10 万星轨
@@ -769,10 +1114,18 @@ export const useGraphStore = defineStore('graph', () => {
     activeDiff, activeDiffLoading, activeDiffError, worktreeScope,
     compareDiff, compareDiffLoading, compareDiffError, compareThreeDot,
     worktree, precheckResults, precheckLoading, mergeTargetBranch, mergeSourceBranch,
+    opsBusy, opsNotice, opsError, undoStack,
+    highlightSourceSet, highlightTargetSet, highlightVersion, highlightLoadingKey, highlightMeta,
+    conflictHighlightSummary, firstLoadedHighlightSha,
+    divergence, divergenceLoading, divergenceError, divergenceASet, divergenceBSet,
+    fileConflictSides, fileConflictAnalysis, fileConflictLoading, fileConflictError, fileConflictKey, fileConflictSeqToken,
     loadBenchmark, openRepo, loadMoreLocal, toggleSelect, selectSingle, clearSelection,
     switchOrientation, bump, takePendingShift,
     performRefresh, toggleLiveWatch, stopListening,
     setWorktreeScope, setCompareThreeDot, refreshSelectionDiffs,
-    runMergePrecheck, runPrecheckSelected, runPrecheckBranches, removePrecheck, clearPrechecks
+    runMergePrecheck, runPrecheckSelected, runPrecheckBranches, removePrecheck, clearPrechecks,
+    runCreateBranch, runSwitchBranch, runCreateTag, runUndoLast, refreshUndoStack,
+    toggleConflictHighlight, clearConflictHighlight,
+    runDivergenceFor, clearDivergenceHighlight, openFileConflictAttribution, closeFileConflictAttribution
   }
 })

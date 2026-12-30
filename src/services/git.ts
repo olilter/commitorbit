@@ -2,12 +2,16 @@ import { invoke } from '@tauri-apps/api/core'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import type {
   CommitDetail,
+  ConflictCommits,
   DiffResult,
+  DivergenceResult,
+  FileConflictSides,
   GraphPage,
   MergePreview,
   RefreshResult,
   RepoChangedPayload,
   RepoInfo,
+  UndoEntry,
   WorktreeOverview
 } from '../core/types'
 
@@ -68,4 +72,75 @@ export async function stopRepositoryWatch(): Promise<void> {
 
 export function listenRepoChanged(cb: (payload: RepoChangedPayload) => void): Promise<UnlistenFn> {
   return listen<RepoChangedPayload>('repo-changed', e => cb(e.payload))
+}
+
+/** 统一格式化后端 String 错误或结构化 OpsError 对象 */
+export function formatIpcError(err: unknown): string {
+  if (typeof err === 'string') return err
+  if (err && typeof err === 'object') {
+    const obj = err as Record<string, unknown>
+    if (typeof obj.message === 'string') return obj.message
+  }
+  return String(err)
+}
+
+export function getOpsErrorCode(err: unknown): string {
+  if (err && typeof err === 'object' && typeof (err as Record<string, unknown>).code === 'string') {
+    return (err as Record<string, unknown>).code as string
+  }
+  return ''
+}
+
+export async function createBranch(
+  path: string,
+  name: string,
+  startPoint: string | null,
+  checkout: boolean
+): Promise<RepoInfo> {
+  return invoke<RepoInfo>('create_branch', { path, name, startPoint, checkout })
+}
+
+export async function switchBranch(path: string, name: string, detach = false): Promise<RepoInfo> {
+  return invoke<RepoInfo>('switch_branch', { path, name, detach })
+}
+
+export async function createTag(
+  path: string,
+  name: string,
+  targetSha: string,
+  message?: string
+): Promise<RepoInfo> {
+  return invoke<RepoInfo>('create_tag', { path, name, targetSha, message: message ?? null })
+}
+
+/** 返回按栈顶在前排序的撤销记录（[0] 即下一次 undo_last 将撤销的操作） */
+export async function listUndoStack(path: string): Promise<UndoEntry[]> {
+  return invoke<UndoEntry[]>('list_undo_stack', { path })
+}
+
+export async function undoLast(path: string): Promise<RepoInfo> {
+  return invoke<RepoInfo>('undo_last', { path })
+}
+
+export async function findConflictCommits(
+  path: string,
+  target: string,
+  source: string,
+  files: string[]
+): Promise<ConflictCommits> {
+  return invoke<ConflictCommits>('find_conflict_commits', { path, target, source, files })
+}
+
+export async function analyzeDivergence(path: string, a: string, b: string): Promise<DivergenceResult> {
+  return invoke<DivergenceResult>('analyze_divergence', { path, a, b })
+}
+
+export async function getFileConflictSides(
+  path: string,
+  base: string | null,
+  target: string,
+  source: string,
+  file: string
+): Promise<FileConflictSides> {
+  return invoke<FileConflictSides>('get_file_conflict_sides', { path, base, target, source, file })
 }

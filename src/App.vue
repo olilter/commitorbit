@@ -49,6 +49,31 @@
           <button v-if="store.worktree?.hasChanges" class="tb-btn wt-btn" title="聚焦并查看未提交工作区行级 Diff" @click="openWorktreeNode">
             未提交改动 ({{ (store.worktree.staged + store.worktree.unstaged + store.worktree.untracked) }})
           </button>
+          <div ref="branchWrapRef" class="branch-menu-wrap">
+            <button
+              class="tb-btn"
+              :class="{ active: branchPanelOpen }"
+              :disabled="!store.repoInfo"
+              title="本地分支切换、新建分支、新建标签"
+              @click="toggleBranchPanel"
+            >
+              分支：{{ store.repoInfo?.headBranch || '游离 HEAD' }} ▾
+            </button>
+            <BranchPanel
+              v-if="branchPanelOpen"
+              :preset="branchPreset"
+              @close="branchPanelOpen = false"
+              @switched="onBranchSwitched"
+            />
+          </div>
+          <button
+            class="tb-btn undo-btn"
+            :disabled="!store.undoStack.length || store.opsBusy"
+            :title="undoTooltip"
+            @click="doUndo"
+          >
+            撤销 ↩<span v-if="store.undoStack.length" class="undo-count">{{ store.undoStack.length }}</span>
+          </button>
         </template>
 
         <div class="sep"></div>
@@ -70,6 +95,7 @@
         ● {{ store.liveWatch ? '.git 实时监听已开启' : '自动监听已暂停' }}
       </span>
       <span v-if="store.lastSyncText && store.mode === 'local'" class="sub-item accent">{{ store.lastSyncText }}</span>
+      <span v-if="store.opsNotice && store.mode === 'local'" class="sub-item accent ops-notice">{{ store.opsNotice }}</span>
       <span v-if="store.repoInfo" class="mono sub-item path-ellipsis" :title="store.repoInfo.path">{{ store.repoInfo.path }}</span>
       <span class="sub-item">分支/标签：{{ store.refs.length }}</span>
       <span class="sub-item">已加载：<b>{{ store.totalLoaded.toLocaleString() }}</b></span>
@@ -82,13 +108,25 @@
       <span>{{ store.errorMsg }}</span>
       <button class="close-btn" @click="store.errorMsg = ''">✕</button>
     </div>
+    <div v-if="store.opsError && !branchPanelOpen" class="err-banner">
+      <span class="ops-banner-text">{{ store.opsError }}</span>
+      <button class="close-btn" @click="store.opsError = ''">✕</button>
+    </div>
 
     <main class="main-area">
       <CommitGraph ref="graphRef" />
 
       <aside class="panel" :class="{ wide: widePanel }">
         <!-- 持续可见的预检结果卡片（点击预检后立即看到，不随切换选区消失） -->
-        <PrecheckList v-if="store.precheckResults.length" @locate="onLocatePrecheck" />
+        <PrecheckList
+          v-if="store.precheckResults.length"
+          @locate="onLocatePrecheck"
+          @focus-sha="onFocusSha"
+          @analyze-divergence="onPrecheckDivergence"
+          @analyze-file="onPrecheckFile"
+        />
+        <DivergenceCard v-if="store.divergence || store.divergenceLoading || store.divergenceError" @focus-pair="onDivergenceFocusPair" @open-commit="onDivergenceOpenCommit" />
+        <ConflictAttribution v-if="store.fileConflictSides || store.fileConflictLoading || store.fileConflictError" />
 
         <!-- 未选中 -->
         <template v-if="store.selectedShas.length === 0">
@@ -125,7 +163,7 @@
               </button>
               <button class="mini-btn" title="交换源与目标" @click="swapPrecheckBranches">⇄ 互换方向</button>
             </div>
-            <div class="muted-hint">也可在图上双选两个提交后一键预检；绿实线弧=干净合并，红弧=有冲突文件。</div>
+            <div class="muted-hint">也可在图上双选两个提交后一键预检；绿实线弧=干净合并，红弧=有冲突文件。双选真实提交会自动给出分叉归因；冲突文件可点击看「哪几行撞车」的行级归因。</div>
           </div>
           <div v-else class="muted-box">打开本地真实仓库后可使用分支冲突预检与未提交节点入图。</div>
 
@@ -209,6 +247,9 @@
               <div v-if="store.mode !== 'local'" class="muted-box" style="margin-top:10px">模拟压测数据无磁盘对象库；打开本地真实仓库后可查看完整行级 Diff。</div>
             </template>
 
+            <div v-if="store.mode === 'local'" class="pre-actions" style="margin-top:10px">
+              <button class="mini-btn" title="以当前选中提交为起点新建分支，或为其打标签" @click="openBranchPanelAtSelected">以此为起点建分支 / 标签</button>
+            </div>
             <DiffViewer v-if="store.mode === 'local'" :diff="store.activeDiff" :loading="store.activeDiffLoading" :error="store.activeDiffError" />
             <div class="tip-box">再按住 Shift 或单击另一个节点，进入双节点行级对比与合并冲突预检</div>
           </template>
@@ -241,7 +282,7 @@
               <button class="mini-btn primary-mini" :disabled="store.precheckLoading" @click="store.runPrecheckSelected('2to1')">将 ② 合入 ①</button>
               <button class="mini-btn" :disabled="store.precheckLoading" @click="store.runPrecheckSelected('1to2')">将 ① 合入 ②</button>
             </div>
-            <div class="muted-hint">预检结果弧直接画在星轨图上：绿色实线=无冲突，红色虚线=冲突；悬停弧上徽章查看冲突文件名，点徽章定位弧线。</div>
+            <div class="muted-hint">预检结果弧直接画在星轨图上：绿色实线=无冲突，红色虚线=冲突；上方「分叉归因」卡已给出两侧自共同祖先以来的独有提交与高亮链路。</div>
           </template>
           <div v-else class="muted-box" style="margin-top:10px">
             双选包含工作区 / Stash 虚拟节点：请分别单击虚拟节点查看其行级 Diff，或选择两个真实提交做对比与合并预检。
@@ -253,11 +294,14 @@
 </template>
 
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { open as openDialog } from '@tauri-apps/plugin-dialog'
 import CommitGraph from './components/CommitGraph.vue'
 import DiffViewer from './components/DiffViewer.vue'
 import PrecheckList from './components/PrecheckList.vue'
+import BranchPanel from './components/BranchPanel.vue'
+import DivergenceCard from './components/DivergenceCard.vue'
+import ConflictAttribution from './components/ConflictAttribution.vue'
 import { WORKTREE_SHA } from './core/refresh'
 import type { PrecheckItem } from './stores/graph'
 import { useGraphStore } from './stores/graph'
@@ -267,6 +311,36 @@ const store = useGraphStore()
 const graphRef = ref<InstanceType<typeof CommitGraph> | null>(null)
 const repoPath = ref('')
 const widePanel = ref(false)
+const branchPanelOpen = ref(false)
+const branchWrapRef = ref<HTMLDivElement | null>(null)
+const branchPreset = ref<{ startPoint?: string; targetSha?: string } | null>(null)
+
+function toggleBranchPanel() {
+  branchPreset.value = null
+  branchPanelOpen.value = !branchPanelOpen.value
+}
+
+function openBranchPanelAtSelected() {
+  const sha = store.selectedCommit?.sha
+  branchPreset.value = sha ? { startPoint: sha, targetSha: sha } : null
+  branchPanelOpen.value = true
+}
+
+function onBranchSwitched(headSha: string | null) {
+  branchPanelOpen.value = false
+  if (headSha) graphRef.value?.focusSha(headSha)
+}
+
+function onDocPointerDown(e: PointerEvent) {
+  if (!branchPanelOpen.value) return
+  const target = e.target as Node | null
+  if (branchWrapRef.value && target && !branchWrapRef.value.contains(target)) {
+    branchPanelOpen.value = false
+  }
+}
+
+onMounted(() => document.addEventListener('pointerdown', onDocPointerDown))
+onBeforeUnmount(() => document.removeEventListener('pointerdown', onDocPointerDown))
 
 const branchRefsAll = computed(() => store.refs.filter(r => r.kind === 'branch'))
 const branchRefs = computed(() => branchRefsAll.value.slice(0, 40))
@@ -274,6 +348,18 @@ const maxLane = computed(() => (store.layout ? store.layout.maxLane : 0))
 const selectedLocal = computed(() => (store.selectedShas.length === 1 ? store.commitMap.get(store.selectedShas[0]) : null))
 const detail = computed(() => (store.selectedShas.length === 1 ? store.details[store.selectedShas[0]] : null))
 const pairHasVirtual = computed(() => store.selectedShas.some(s => s === WORKTREE_SHA || s.startsWith('STASH-')))
+
+const undoTooltip = computed(() => {
+  if (!store.undoStack.length) {
+    return '本次会话内暂无可撤销的 CommitOrbit 写操作（撤销栈仅保存在内存中，重启清空；不追踪外部终端操作）。'
+  }
+  return `下一步撤销：「${store.undoStack[0]?.label || ''}」。仅回退本工具发起的写操作；切回前做工作区保护，引用回退采用 update-ref CAS 校验。`
+})
+
+async function doUndo() {
+  const info = await store.runUndoLast()
+  if (info?.headSha) graphRef.value?.focusSha(info.headSha)
+}
 
 const selectedBadgeText = computed(() => {
   if (store.virtualSelectedKind === 'worktree') return '工作区'
@@ -359,6 +445,30 @@ function onLocatePrecheck(item: PrecheckItem) {
   graphRef.value?.focusPair(item.sourceSha, item.targetSha)
 }
 
+function onFocusSha(sha: string) {
+  store.selectSingle(sha)
+  graphRef.value?.focusSha(sha)
+}
+
+function onDivergenceFocusPair(a: string, b: string) {
+  graphRef.value?.focusPair(a, b)
+}
+
+function onDivergenceOpenCommit(sha: string) {
+  store.selectSingle(sha)
+  if (store.layout && store.layout.bySha.get(sha) !== undefined) graphRef.value?.focusSha(sha)
+}
+
+async function onPrecheckDivergence(item: PrecheckItem) {
+  const res = await store.runDivergenceFor(item.sourceSha, item.targetSha, item.sourceLabel, item.targetLabel)
+  if (res) graphRef.value?.focusPair(item.sourceSha, item.targetSha)
+}
+
+function onPrecheckFile(item: PrecheckItem, file: string) {
+  widePanel.value = true
+  void store.openFileConflictAttribution(item, file)
+}
+
 function formatTime(sec: number) {
   if (!sec) return ''
   return new Date(sec * 1000).toLocaleString('zh-CN', { hour12: false })
@@ -388,6 +498,11 @@ function formatTime(sec: number) {
 .repo-box { display: flex; align-items: center; gap: 4px; }
 .repo-input { width: 230px; background: #0c0e14; border: 1px solid #2a3140; color: #dbe3ee; border-radius: 6px; padding: 6px 10px; font-size: 12px; outline: none; }
 .repo-input:focus { border-color: #2bb8a8; }
+.branch-menu-wrap { position: relative; }
+.undo-btn { display: inline-flex; align-items: center; gap: 5px; }
+.undo-count { font-size: 10px; background: rgba(94, 234, 212, 0.14); color: #5eead4; border-radius: 8px; padding: 0 5px; line-height: 16px; }
+.ops-notice { max-width: 420px; overflow: hidden; text-overflow: ellipsis; }
+.ops-banner-text { white-space: pre-wrap; word-break: break-word; line-height: 1.55; }
 
 .subbar { display: flex; align-items: center; gap: 12px; padding: 6px 16px; font-size: 12px; color: #94a3b8; border-bottom: 1px solid #191d26; background: #0c0e13; white-space: nowrap; overflow: hidden; }
 .mode-badge { padding: 2px 8px; border-radius: 4px; font-size: 11px; font-weight: 600; flex-shrink: 0; }

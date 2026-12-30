@@ -30,6 +30,11 @@
       <span><i class="lg" style="background:#fbbf24"></i>评审 / 标签</span>
       <span><i class="lg" style="background:#f87171"></i>冲突预警</span>
       <span v-if="store.mode === 'local' && store.worktree?.hasChanges"><i class="lg-ring"></i>虚线环=未提交</span>
+      <span v-if="store.highlightMeta"><i class="lg-ring" style="border-color:#f87171"></i>源侧冲突来源</span>
+      <span v-if="store.highlightMeta"><i class="lg-ring" style="border-color:#fbbf24"></i>目标侧冲突来源</span>
+      <span v-if="store.divergence?.mergeBaseSha"><i class="lg-ring" style="border-color:#2bb8a8"></i>A 侧独有链路</span>
+      <span v-if="store.divergence?.mergeBaseSha"><i class="lg-ring" style="border-color:#fbbf24"></i>B 侧独有链路</span>
+      <span v-if="store.divergence?.mergeBaseSha"><i class="lg-ring" style="border-color:#f8fafc"></i>共同祖先</span>
     </div>
   </div>
 </template>
@@ -63,6 +68,7 @@ onMounted(async () => {
   renderer.setOffsets(store.offsets)
   if (store.layout) renderer.setLayout(store.layout, store.links, false)
   renderer.setSelection(store.selectedShas.slice())
+  syncHighlight()
 
   autoTimer = window.setInterval(() => {
     if (!renderer || store.mode !== 'local' || !store.hasMore || store.loadingMore || !store.layout) return
@@ -80,12 +86,27 @@ onMounted(async () => {
   }, 600)
 })
 
+function syncHighlight() {
+  if (!renderer) return
+  if (store.divergence) {
+    renderer.setDivergenceHighlight(store.divergenceASet, store.divergenceBSet, store.divergence.mergeBaseSha)
+  } else {
+    renderer.setHighlightSets(store.highlightSourceSet, store.highlightTargetSet)
+  }
+}
+
 watch(() => store.version, () => {
   if (renderer && store.layout) {
     renderer.setLayout(store.layout, store.links, true)
+    // 翻页 / 刷新新增节点后继续保持已有冲突来源或分叉归因高亮
+    syncHighlight()
     const s = store.takePendingShift()
     if (s) renderer.compensateShift(s.dx, s.dy)
   }
+})
+
+watch(() => store.highlightVersion, () => {
+  syncHighlight()
 })
 
 watch(() => store.resetToken, async () => {

@@ -72,6 +72,12 @@ export class GraphRenderer {
   private offsets = new Map<string, { dx: number; dy: number }>()
   private selected: string[] = []
   private hoverSha: string | null = null
+  // M3-C / M4-A 高亮集合（非响应式，只按可见候选节点 O(visible) 命中检查）
+  private hlMode: 'conflict' | 'divergence' = 'conflict'
+  private hlSource: Set<string> = new Set()
+  private hlTarget: Set<string> = new Set()
+  private hlBaseSha: string | null = null
+  private topVisBuf: number[] = []
 
   private cam: Camera = { x: 0, y: 0, scale: 1 }
   private view: ViewRect = { width: 1, height: 1 }
@@ -211,6 +217,31 @@ export class GraphRenderer {
   setSelection(shas: string[]) {
     this.selected = shas
     this.requestDraw(false, true)
+  }
+
+  setHighlightSets(sourceSet: Set<string> | null, targetSet: Set<string> | null) {
+    this.hlMode = 'conflict'
+    this.hlBaseSha = null
+    this.hlSource = sourceSet ?? new Set()
+    this.hlTarget = targetSet ?? new Set()
+    this.requestDraw(true, true)
+  }
+
+  /** M4-A 分叉归因高亮：A 侧孔雀青、B 侧琥珀、共同祖先亮白双环 */
+  setDivergenceHighlight(aSet: Set<string> | null, bSet: Set<string> | null, mergeBaseSha: string | null) {
+    this.hlMode = 'divergence'
+    this.hlSource = aSet ?? new Set()
+    this.hlTarget = bSet ?? new Set()
+    this.hlBaseSha = mergeBaseSha
+    this.requestDraw(true, true)
+  }
+
+  private hasConflictHighlight(): boolean {
+    return this.hlSource.size > 0 || this.hlTarget.size > 0 || this.hlBaseSha !== null
+  }
+
+  private isHlMatch(sha: string): boolean {
+    return this.hlSource.has(sha) || this.hlTarget.has(sha) || (this.hlBaseSha !== null && sha === this.hlBaseSha)
   }
 
   setHover(sha: string | null) {
@@ -432,22 +463,50 @@ export class GraphRenderer {
     ctx.globalAlpha = 1
     this.lastEdgeCount = drawnEdges
 
-    // 2) 画节点：按颜色批量填充圆点
-    ctx.fillStyle = '#0d0f14'
-    for (let ci = 0; ci < PALETTE.length; ci++) {
-      ctx.beginPath()
-      for (let k = 0; k < visCount; k++) {
-        const n = st.nodes[this.visBuf[k]]
-        if (n.virtual) continue
-        const colorIdx = n.isMain ? 0 : n.colorIdx
-        if (colorIdx !== ci) continue
-        const sx = w2sX(n.x), sy = w2sY(n.y)
-        const r = (n.isHead || n.tags.length ? 5 : 3.5) * Math.min(Math.max(scale, 0.35), 1.4)
-        ctx.moveTo(sx + r, sy)
-        ctx.arc(sx, sy, r, 0, Math.PI * 2)
+    // 2) 画节点：按颜色批量填充圆点（冲突来源高亮开启时，未命中节点淡化、命中节点保持全亮）
+    const hlOn = this.hasConflictHighlight()
+    if (!hlOn) {
+      for (let ci = 0; ci < PALETTE.length; ci++) {
+        ctx.beginPath()
+        for (let k = 0; k < visCount; k++) {
+          const n = st.nodes[this.visBuf[k]]
+          if (n.virtual) continue
+          const colorIdx = n.isMain ? 0 : n.colorIdx
+          if (colorIdx !== ci) continue
+          const sx = w2sX(n.x), sy = w2sY(n.y)
+          const r = (n.isHead || n.tags.length ? 5 : 3.5) * Math.min(Math.max(scale, 0.35), 1.4)
+          ctx.moveTo(sx + r, sy)
+          ctx.arc(sx, sy, r, 0, Math.PI * 2)
+        }
+        ctx.fillStyle = PALETTE[ci]
+        ctx.fill()
       }
-      ctx.fillStyle = PALETTE[ci]
-      ctx.fill()
+    } else {
+      for (let pass = 0; pass < 2; pass++) {
+        ctx.globalAlpha = pass === 0 ? 0.22 : 1
+        for (let ci = 0; ci < PALETTE.length; ci++) {
+          ctx.beginPath()
+          let cnt = 0
+          for (let k = 0; k < visCount; k++) {
+            const n = st.nodes[this.visBuf[k]]
+            if (n.virtual) continue
+            const match = this.isHlMatch(n.sha)
+            if ((pass === 1) !== match) continue
+            const colorIdx = n.isMain ? 0 : n.colorIdx
+            if (colorIdx !== ci) continue
+            const sx = w2sX(n.x), sy = w2sY(n.y)
+            const r = (n.isHead || n.tags.length ? 5 : 3.5) * Math.min(Math.max(scale, 0.35), 1.4)
+            ctx.moveTo(sx + r, sy)
+            ctx.arc(sx, sy, r, 0, Math.PI * 2)
+            cnt++
+          }
+          if (cnt > 0) {
+            ctx.fillStyle = PALETTE[ci]
+            ctx.fill()
+          }
+        }
+      }
+      ctx.globalAlpha = 1
     }
 
     // 虚拟节点：空心虚线圆环（工作区青 / Stash 琥珀）
@@ -571,6 +630,91 @@ export class GraphRenderer {
       this.badgeRects.push({ x: bx, y: by - 4, w: tw, h: 28, link })
     }
 
+    // 1.5) M3-C 冲突来源 / M4-A 分叉归因高亮：只遍历视口候选区间，O(visible)，不扫 10 万全图
+    if (this.hasConflictHighlight()) {
+      const vc = this.collectVisible(this.topVisBuf)
+      const r = 8.5 * Math.min(Math.max(s, 0.45), 1.4) + 3
+      if (this.hlMode === 'divergence') {
+        // 先画两条分叉链路上的连线（当前可见节点指向其父且两端属于同侧集合或 merge-base）
+        for (const side of [0, 1] as const) {
+          const set = side === 0 ? this.hlSource : this.hlTarget
+          const col = side === 0 ? '#2bb8a8' : '#fbbf24'
+          ctx.beginPath()
+          for (let k = 0; k < vc; k++) {
+            const n = st.nodes[this.topVisBuf[k]]
+            if (!set.has(n.sha)) continue
+            const cis = st.childEdges[this.topVisBuf[k]] || []
+            for (const ei of cis) {
+              const e = st.edges[ei]
+              const pi = st.bySha.get(e.parentSha)
+              const p = pi !== undefined ? st.nodes[pi] : undefined
+              if (!p) continue
+              if (!set.has(p.sha) && p.sha !== this.hlBaseSha) continue
+              const csx = w2sX(n.x), csy = w2sY(n.y), psx = w2sX(p.x), psy = w2sY(p.y)
+              if ((csx < -250 && psx < -250) || (csx > this.view.width + 250 && psx > this.view.width + 250)) continue
+              const [x1, y1, c1x, c1y, c2x, c2y, x2, y2] = edgeGeometry(n, p, st.orientation, e.laneTo, st.laneGap, st.colGap)
+              this.traceCurve(ctx, x1, y1, c1x, c1y, c2x, c2y, x2, y2)
+            }
+          }
+          ctx.strokeStyle = col
+          ctx.lineWidth = 2.8
+          ctx.globalAlpha = 0.92
+          ctx.stroke()
+        }
+        // 再画独有提交外环与共同祖先双环
+        ctx.globalAlpha = 0.95
+        ctx.lineWidth = 2.4
+        for (let k = 0; k < vc; k++) {
+          const n = st.nodes[this.topVisBuf[k]]
+          const sx = w2sX(n.x), sy = w2sY(n.y)
+          if (n.sha === this.hlBaseSha) {
+            ctx.beginPath()
+            ctx.arc(sx, sy, r + 4, 0, Math.PI * 2)
+            ctx.strokeStyle = '#f8fafc'
+            ctx.lineWidth = 2.4
+            ctx.stroke()
+            ctx.beginPath()
+            ctx.arc(sx, sy, Math.max(3, r - 2), 0, Math.PI * 2)
+            ctx.strokeStyle = '#5eead4'
+            ctx.lineWidth = 1.6
+            ctx.stroke()
+            ctx.lineWidth = 2.4
+            continue
+          }
+          const inA = this.hlSource.has(n.sha)
+          const inB = this.hlTarget.has(n.sha)
+          if (!inA && !inB) continue
+          ctx.beginPath()
+          ctx.arc(sx, sy, r, 0, Math.PI * 2)
+          ctx.strokeStyle = inA ? '#2bb8a8' : '#fbbf24'
+          ctx.stroke()
+        }
+      } else {
+        ctx.globalAlpha = 0.95
+        ctx.lineWidth = 2.4
+        for (let k = 0; k < vc; k++) {
+          const n = st.nodes[this.topVisBuf[k]]
+          const inS = this.hlSource.has(n.sha)
+          const inT = this.hlTarget.has(n.sha)
+          if (!inS && !inT) continue
+          const sx = w2sX(n.x), sy = w2sY(n.y)
+          ctx.beginPath()
+          ctx.arc(sx, sy, r, 0, Math.PI * 2)
+          ctx.strokeStyle = inS ? '#f87171' : '#fbbf24'
+          ctx.stroke()
+          if (inS && inT) {
+            ctx.beginPath()
+            ctx.arc(sx, sy, Math.max(3, r - 4), 0, Math.PI * 2)
+            ctx.strokeStyle = '#fbbf24'
+            ctx.lineWidth = 1.4
+            ctx.stroke()
+            ctx.lineWidth = 2.4
+          }
+        }
+      }
+      ctx.globalAlpha = 1
+    }
+
     // 2) Hover 关联边高亮（使用邻接索引 O(degree)）
     const activeSha = this.hoverSha || (this.selected.length === 1 ? this.selected[0] : null)
     if (activeSha) {
@@ -637,12 +781,20 @@ export class GraphRenderer {
       this.updateLabels([])
       return
     }
-    // 挑有内容的标签（分支头/标签/合并提交，或缩放足够时普通提交），避免过度密集
+    // 挑有内容的标签（冲突高亮开启时优先分配槽位给命中来源节点），避免过度密集
     const picked: number[] = []
     const scale = this.cam.scale
+    const hlOn = this.hasConflictHighlight()
+    if (hlOn) {
+      for (let k = 0; k < indices.length && picked.length < MAX_LABEL_SLOTS; k++) {
+        const i = indices[k]
+        if (this.isHlMatch(st.nodes[i].sha)) picked.push(i)
+      }
+    }
     for (let k = 0; k < indices.length && picked.length < MAX_LABEL_SLOTS; k++) {
       const i = indices[k]
       const n = st.nodes[i]
+      if (hlOn && this.isHlMatch(n.sha)) continue
       if (scale < 0.55 && n.branches.length === 0 && n.tags.length === 0 && !n.isHead) continue
       picked.push(i)
     }
@@ -666,6 +818,8 @@ export class GraphRenderer {
         this.activeSlots.set(n.sha, slotIdx)
       }
       const slot = this.labelPool[slotIdx]
+      const targetOpacity = this.hasConflictHighlight() && !this.isHlMatch(n.sha) ? '0.32' : '1'
+      if (slot.el.style.opacity !== targetOpacity) slot.el.style.opacity = targetOpacity
       if (slot.sha !== n.sha) {
         slot.sha = n.sha
         slot.metaEl.textContent = n.virtual === 'worktree' ? '未提交快照' : n.sha.slice(0, 7)

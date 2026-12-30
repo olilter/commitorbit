@@ -111,6 +111,38 @@ type SessionMap = HashMap<String, RepoSession>;
 pub struct AppState {
     sessions: Arc<Mutex<SessionMap>>,
     pub(crate) watchers: Arc<Mutex<watcher::WatchMap>>,
+    /// 串行化本工具发起的写操作与 Undo，避免并发双击互相踩踏
+    pub(crate) op_lock: Arc<Mutex<()>>,
+    pub(crate) undo_stacks: Arc<Mutex<HashMap<String, std::collections::VecDeque<crate::ops::UndoEntry>>>>,
+    pub(crate) undo_seq: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl AppState {
+    pub(crate) fn canonical_key(path: &str) -> Result<String, String> {
+        let canonical = std::fs::canonicalize(path)
+            .map_err(|e| format!("路径不存在: {e}"))?
+            .to_string_lossy()
+            .trim_start_matches(r"\\?\")
+            .trim_end_matches(['\\', '/'])
+            .to_string();
+        Ok(canonical)
+    }
+
+    pub(crate) fn has_session(&self, canonical_path: &str) -> bool {
+        self.sessions
+            .lock()
+            .map(|m| m.contains_key(canonical_path))
+            .unwrap_or(false)
+    }
+
+    /// 写操作成功后立即重算会话骨架与 refs，返回最新 RepoInfo（前端再主动 performRefresh）
+    pub(crate) fn reload_info(&self, canonical_path: &str) -> Result<RepoInfo, String> {
+        let session = open_and_load(canonical_path)?;
+        let info = session.info.clone();
+        let mut map = self.sessions.lock().map_err(|_| "内部锁错误".to_string())?;
+        map.insert(canonical_path.to_string(), session);
+        Ok(info)
+    }
 }
 
 fn short_ref_name(full: &str) -> String {
@@ -308,11 +340,7 @@ pub async fn open_repository<R: tauri::Runtime>(
     path: String,
     state: State<'_, AppState>,
 ) -> Result<(RepoInfo, GraphPage), String> {
-    let canonical = std::fs::canonicalize(&path)
-        .map_err(|e| format!("路径不存在: {e}"))?
-        .to_string_lossy()
-        .trim_start_matches(r"\\?\")
-        .to_string();
+    let canonical = AppState::canonical_key(&path)?;
 
     let sessions_arc = state.sessions.clone();
     let canonical_clone = canonical.clone();
@@ -413,11 +441,7 @@ pub async fn refresh_repository<R: tauri::Runtime>(
     loaded_shas: Option<Vec<String>>,
     state: State<'_, AppState>,
 ) -> Result<RefreshResult, String> {
-    let canonical = std::fs::canonicalize(&path)
-        .map_err(|e| format!("路径不存在: {e}"))?
-        .to_string_lossy()
-        .trim_start_matches(r"\\?\")
-        .to_string();
+    let canonical = AppState::canonical_key(&path)?;
 
     let sessions_arc = state.sessions.clone();
     let canonical_clone = canonical.clone();

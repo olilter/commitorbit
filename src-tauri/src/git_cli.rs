@@ -74,7 +74,7 @@ struct GitOut {
     capped: bool,
 }
 
-fn validate_rev(rev: &str) -> Result<(), String> {
+pub(crate) fn validate_rev(rev: &str) -> Result<(), String> {
     if rev.trim().is_empty() {
         return Err("空的提交或分支引用".to_string());
     }
@@ -153,7 +153,7 @@ fn short_sha(sha: &str) -> String {
     sha.chars().take(7).collect()
 }
 
-fn resolve_commit(repo_path: &str, rev: &str) -> Result<String, String> {
+pub(crate) fn resolve_commit(repo_path: &str, rev: &str) -> Result<String, String> {
     validate_rev(rev)?;
     let spec = format!("{rev}^{{commit}}");
     let out = run_git_small(repo_path, &["rev-parse", "--verify", &spec])?;

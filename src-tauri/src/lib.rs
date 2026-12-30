@@ -1,5 +1,7 @@
+mod attribution;
 mod git_cli;
 mod graph;
+mod ops;
 mod watcher;
 
 #[cfg(test)]
@@ -21,6 +23,14 @@ pub fn run() {
             git_cli::get_worktree_diff,
             git_cli::get_stash_diff,
             git_cli::preview_merge,
+            ops::create_branch,
+            ops::switch_branch,
+            ops::create_tag,
+            ops::list_undo_stack,
+            ops::undo_last,
+            ops::find_conflict_commits,
+            attribution::analyze_divergence,
+            attribution::get_file_conflict_sides,
             watcher::stop_repository_watch
         ])
         .run(tauri::generate_context!())
