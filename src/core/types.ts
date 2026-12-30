@@ -121,7 +121,7 @@ export interface RefreshResult {
   totalCount: number
   historyRewritten: boolean
   addedTruncated?: boolean
-  /** 截断前真实新增提交总数（added 数组上限 2000）；截断时前端须用 headPage 一致切片重建游标 */
+  /** 截断前真实新增提交总数（added 数组上限 2000）；只要 addedTotal > 0，headPage 即为一致前缀切片，前端须用其整体替换重建游标 */
   addedTotal?: number
 }
 

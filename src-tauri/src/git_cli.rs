@@ -638,11 +638,25 @@ pub fn compare_commits_inner(
 }
 
 pub fn worktree_overview_inner(repo_path: &str) -> Result<WorktreeOverview, String> {
-    let out = run_git_small(
-        repo_path,
-        &["status", "--porcelain=v1", "-z", "--untracked-files=normal"],
-    )?;
-    if out.code != 0 {
+    worktree_overview_with_limit(repo_path, 4 * 1024 * 1024)
+}
+
+fn worktree_overview_with_limit(
+    repo_path: &str,
+    max_bytes: usize,
+) -> Result<WorktreeOverview, String> {
+    let args: Vec<String> = ["status", "--porcelain=v1", "-z", "--untracked-files=normal"]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    let out = run_git_capped(repo_path, &args, max_bytes, GIT_DEFAULT_TIMEOUT, true)?;
+    parse_worktree_overview(&out)
+}
+
+fn parse_worktree_overview(out: &GitOut) -> Result<WorktreeOverview, String> {
+    // NEW-5：超上限截断时 run_git_capped 会 kill_process_tree 终止 git，退出码非 0（Windows 实测为 1）属预期，
+    // 必须与 run_diff_and_parse 一样放行 capped，否则永远走 Err，WorktreeOverview.truncated 不可达
+    if out.code != 0 && !out.capped {
         return Err(format!("扫描工作区状态失败: {}", out.stderr));
     }
     let text = String::from_utf8_lossy(&out.stdout);
@@ -1067,6 +1081,46 @@ mod tests {
         let diff = commit_diff_inner(&p, &sha).unwrap();
         let f = diff.files.iter().find(|f| f.path == "moved.txt").expect("moved.txt in commit diff");
         assert_eq!((numstat_entry.0, numstat_entry.1), (f.additions, f.deletions), "numstat_map 与 get_commit_diff 口径必须一致");
+    }
+
+    #[test]
+    fn worktree_overview_capped_status_returns_partial_result_instead_of_error() {
+        // 确定性单测：被 kill_process_tree 终止（code=1）且 capped=true 时必须返回 Ok(truncated=true)
+        let killed_out = GitOut {
+            stdout: b"?? untracked-a.txt\0M  staged-b.txt\0".to_vec(),
+            stderr: "terminated".to_string(),
+            code: 1,
+            capped: true,
+        };
+        let ov = parse_worktree_overview(&killed_out).expect("capped 非零退出码不得报 Err");
+        assert!(ov.truncated && ov.has_changes);
+        assert_eq!(ov.untracked, 1);
+        assert_eq!(ov.staged, 1);
+        assert_eq!(ov.unstaged, 0, "M  仅暂存修改，不计入未暂存");
+
+        // 未截断的真实错误（如非 git 目录 / 严重故障退出码 128）仍必须报错
+        let failed_out = GitOut {
+            stdout: Vec::new(),
+            stderr: "fatal: not a git repository".to_string(),
+            code: 128,
+            capped: false,
+        };
+        assert!(parse_worktree_overview(&failed_out).is_err());
+
+        // 真实子进程路径：注入较小字节上限，验证 run_git_capped -> worktree_overview 端到端返回截断结果
+        let tr = make_repo();
+        let dir = &tr.path;
+        for i in 0..600usize {
+            let name = format!("u{i:04}-{}.txt", "a".repeat(180));
+            fs::write(dir.join(name), b"x\n").unwrap();
+        }
+        let p = dir.to_string_lossy().to_string();
+        let capped_ov = worktree_overview_with_limit(&p, 16 * 1024)
+            .expect("真实超上限 status 必须返回 Ok 而非 Err");
+        assert!(capped_ov.truncated, "输出超过注入上限时必须标记 truncated");
+        assert!(capped_ov.has_changes && capped_ov.untracked > 0);
+        assert!(capped_ov.untracked < 600, "截断后的计数只是部分下限");
+        assert!(capped_ov.untracked_paths.len() <= capped_ov.untracked);
     }
 
     #[test]

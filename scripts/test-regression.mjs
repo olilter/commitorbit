@@ -1,9 +1,10 @@
 // 报告回归测试：打包真实 Pinia store（仅 Mock services/git IPC 层），验证：
 // - P2-4：取消选择到空选区、双虚拟节点早退、Stash 消失时，过期慢 IPC Diff 响应不得回填覆盖
-// - P2-5：外部新增分支提交前插后 nextCursor 同步偏移；loadMoreLocal 自动跳过全重复空页且保持拓扑
+// - P2-5：外部新增分支提交后采用一致前缀 headPage 游标续拉；loadMoreLocal 自动跳过全重复空页且保持拓扑
 // - NEW-1：单次刷新新增 >2000（2500 / 3000）触发 addedTruncated 时，nextCursor 非空/null 下均不丢提交且拓扑 0 违例
 // - NEW-2：Diff / 对比 Diff 加载中 clearSelection() 立即复位 loading，且旧请求 resolve 后不回填、不卡死
 // - NEW-3：loadMoreLocal parentAlreadyLoaded 兜底重建后新提交排在父节点之前，拓扑 0 违例
+// - NEW-4：非截断新增（<=2000）与未加载旧历史时间戳交错时，统一走一致前缀 headPage 替换，旧/新提交均零丢失
 import { build } from 'esbuild'
 import { mkdtempSync, writeFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -142,7 +143,7 @@ const mkRepoInfo = (headSha, stashes = []) => ({
   assert(store.activeDiff?.headLabel === 'FRESH', 'case1d 最新请求的 Diff 必须正常生效')
 }
 
-// ===================== 用例组 2：P2-5 前插游标偏移 + 空页连续拉取 =====================
+// ===================== 用例组 2：P2-5 一致前缀游标推进 + 空页连续拉取 =====================
 {
   // 初始后端 order：0..10399 共 10,400 个提交；初始加载前 400 条
   const oldOrder = Array.from({ length: 10400 }, (_, i) => mkCommit(i, i + 1 < 10400 ? i + 1 : null))
@@ -161,14 +162,18 @@ const mkRepoInfo = (headSha, stashes = []) => ({
     fetchWorktreeOverview: async () => ({ hasChanges: false, staged: 0, unstaged: 0, untracked: 0, untrackedPaths: [] }),
     stopRepositoryWatch: async () => {},
     listUndoStack: async () => [],
-    refreshRepository: async () => ({
-      info: mkRepoInfo(fresh1000[0].sha),
-      added: fresh1000,
-      headPage: { commits: fresh1000.slice(0, 400), nextCursor: '400', hasMore: true },
-      totalCount: fullOrder.length,
-      historyRewritten: false,
-      addedTruncated: false
-    })
+    refreshRepository: async (_p, loadedShas) => {
+      const headLimit = Math.min(50000, Math.max(400, loadedShas.length + fresh1000.length))
+      return {
+        info: mkRepoInfo(fresh1000[0].sha),
+        added: fresh1000,
+        addedTotal: fresh1000.length,
+        headPage: { commits: fullOrder.slice(0, headLimit), nextCursor: String(headLimit), hasMore: true },
+        totalCount: fullOrder.length,
+        historyRewritten: false,
+        addedTruncated: false
+      }
+    }
   }
   const { makeStore } = await import(pathToFileURL(outFile).href + '?v=2')
   const store = await makeStore()
@@ -176,8 +181,8 @@ const mkRepoInfo = (headSha, stashes = []) => ({
   assert(store.nextCursor === '400' && store.totalLoaded === 400, '前置：初始加载 400，游标 400')
 
   await store.performRefresh(false)
-  assert(store.totalLoaded === 1400, `前插后已加载应为 1400，实际 ${store.totalLoaded}`)
-  assert(store.nextCursor === '1400', `前插 1000 后游标应偏移到 1400，实际 ${store.nextCursor}`)
+  assert(store.totalLoaded === 1400, `一致切片替换后已加载应为 1400，实际 ${store.totalLoaded}`)
+  assert(store.nextCursor === '1400', `一致切片替换后游标应采用 headPage.nextCursor=1400，实际 ${store.nextCursor}`)
 
   // 正常后端分页 mock：按 fullOrder 切片返回
   let customFetch = null
@@ -413,6 +418,117 @@ function countLayoutTopoViolations(store) {
   assert(countLayoutTopoViolations(store) === 0, `case5 兜底重建后拓扑违例必须为 0，实际 ${countLayoutTopoViolations(store)}`)
 }
 
+// ===================== 用例组 6：NEW-4 非截断新增与旧历史交错一致切片（addedTotal <= 2000） =====================
+{
+  const cases = [
+    { freshN: 300, oldLen: 5000, loadedCount: 400, cursorNull: false },
+    { freshN: 300, oldLen: 300, loadedCount: 300, cursorNull: true }
+  ]
+  const { makeStore } = await import(pathToFileURL(outFile).href + '?v=6')
+
+  for (let ci = 0; ci < cases.length; ci++) {
+    const { freshN, oldLen, loadedCount, cursorNull } = cases[ci]
+    const tag = `case6-new4-nontrunc-interleaved-${ci}`
+    const oldOrder = Array.from({ length: oldLen }, (_, i) => mkCommit(i, i + 1 < oldLen ? i + 1 : null))
+    const loaded0 = oldOrder.slice(0, loadedCount)
+    const parentBaseIdx = Math.min(loadedCount + 50, oldLen - 1)
+    const fresh = Array.from({ length: freshN }, (_, k) => ({
+      sha: shaOf(100000 + k),
+      parents: [k + 1 < freshN ? shaOf(100000 + k + 1) : oldOrder[parentBaseIdx].sha],
+      author: 't',
+      time: 1700000000 - loadedCount * 10 + k * 3,
+      subject: `fresh interleaved ${k}`
+    }))
+
+    // 将 fresh 按「子先父后」的相对顺序均匀插入 oldOrder[0..parentBaseIdx-1] 区间，
+    // 使新提交与未加载旧提交真实交错，且全序严格满足父下标 > 子下标
+    const fullOrder = []
+    let fi = 0
+    for (let oi = 0; oi < oldLen; oi++) {
+      if (oi < parentBaseIdx) {
+        const targetFresh = Math.floor(((oi + 1) * freshN) / (parentBaseIdx + 1))
+        while (fi < targetFresh) fullOrder.push(fresh[fi++])
+      } else if (oi === parentBaseIdx) {
+        while (fi < freshN) fullOrder.push(fresh[fi++])
+      }
+      fullOrder.push(oldOrder[oi])
+    }
+
+    globalThis.__git = {
+      openLocalRepository: async () => [mkRepoInfo(loaded0[0].sha), {
+        commits: loaded0,
+        nextCursor: cursorNull ? null : String(loadedCount),
+        hasMore: !cursorNull
+      }],
+      fetchWorktreeOverview: async () => ({ hasChanges: false, staged: 0, unstaged: 0, untracked: 0, untrackedPaths: [], truncated: false }),
+      stopRepositoryWatch: async () => {},
+      listUndoStack: async () => [],
+      fetchCommitDetail: async (sha) => ({ sha, parents: [], author: '', email: '', time: 1, message: 'm', files: [] }),
+      fetchCommitDiff: async (_p, sha) => emptyDiff(sha),
+      compareCommits: async () => emptyDiff('cmp'),
+      analyzeDivergence: async () => { throw new Error('not expected in group 6') },
+      refreshRepository: async (_p, loadedShas) => {
+        const headLimit = Math.min(50000, Math.max(400, loadedShas.length + freshN))
+        const pageCommits = fullOrder.slice(0, headLimit)
+        const hasMore = headLimit < fullOrder.length
+        return {
+          info: mkRepoInfo(fresh[0].sha),
+          added: fresh.slice(0, 2000),
+          addedTotal: freshN,
+          headPage: {
+            commits: pageCommits,
+            nextCursor: hasMore ? String(headLimit) : null,
+            hasMore
+          },
+          totalCount: fullOrder.length,
+          historyRewritten: false,
+          addedTruncated: false
+        }
+      },
+      fetchGraphPage: async (_p, cursor, limit) => {
+        const start = Number(cursor)
+        const slice = fullOrder.slice(start, start + limit)
+        return {
+          commits: slice,
+          nextCursor: start + slice.length < fullOrder.length ? String(start + slice.length) : null,
+          hasMore: start + slice.length < fullOrder.length
+        }
+      }
+    }
+
+    const store = await makeStore()
+    await store.openRepo('E:/mock-repo')
+    store.selectSingle(oldOrder[10].sha)
+    await store.performRefresh(false)
+
+    // 刷新后必须与后端一致前缀切片完全一致（而不是 [freshAdded, ...realOld] 拼装），且保留仍在切片内的选区
+    const expectedHeadLimit = Math.min(50000, Math.max(400, loadedCount + freshN))
+    assert(store.totalLoaded === expectedHeadLimit, `${tag} 刷新后 totalLoaded 应等于一致切片长度 ${expectedHeadLimit}，实际 ${store.totalLoaded}`)
+    assert(store.nextCursor === (expectedHeadLimit < fullOrder.length ? String(expectedHeadLimit) : null), `${tag} nextCursor 必须采用 headPage.nextCursor，实际 ${store.nextCursor}`)
+    const headSliceSet = new Set(fullOrder.slice(0, expectedHeadLimit).map(c => c.sha))
+    const afterRefreshShas = store.commits.filter(c => !c.virtual).map(c => c.sha)
+    assert(afterRefreshShas.every(s => headSliceSet.has(s)), `${tag} 刷新后已加载集合必须等于后端 headPage 前缀集合`)
+    assert(store.selectedShas.includes(oldOrder[10].sha), `${tag} 一致切片内的旧提交选区应保留`)
+    assert(countLayoutTopoViolations(store) === 0, `${tag} 刷新重建后拓扑违例必须为 0`)
+
+    let guard = 0
+    while (store.hasMore && guard++ < 200) {
+      await store.loadMoreLocal()
+    }
+    assert(!store.hasMore, `${tag} 连续翻页后 hasMore 应收敛为 false（guard=${guard}）`)
+
+    const realShas = store.commits.filter(c => !c.virtual).map(c => c.sha)
+    const realSet = new Set(realShas)
+    const missingOld = oldOrder.filter(c => !realSet.has(c.sha)).length
+    const missingFresh = fresh.filter(c => !realSet.has(c.sha)).length
+    assert(realShas.length === realSet.size, `${tag} 已加载真实提交不得重复`)
+    assert(missingOld === 0, `${tag} 缺失旧提交数必须为 0，实际 missingOld=${missingOld}`)
+    assert(missingFresh === 0, `${tag} 缺失新提交数必须为 0，实际 missingFresh=${missingFresh}`)
+    assert(realShas.length === fullOrder.length, `${tag} totalLoaded 应等于 totalCount=${fullOrder.length}，实际 ${realShas.length}`)
+    assert(countLayoutTopoViolations(store) === 0, `${tag} 全部翻页完成后拓扑违例必须为 0`)
+  }
+}
+
 console.log(JSON.stringify({
   ok: true,
   suite: 'test:regression',
@@ -421,7 +537,8 @@ console.log(JSON.stringify({
     'P2-5-cursor-and-empty-pages',
     'NEW-1-refresh-added-truncated-contract',
     'NEW-2-clear-selection-loading-reset',
-    'NEW-3-loadmore-topology-guard'
+    'NEW-3-loadmore-topology-guard',
+    'NEW-4-refresh-nontruncated-interleaved'
   ]
 }))
 rmSync(tmp, { recursive: true, force: true })

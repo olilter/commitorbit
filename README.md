@@ -67,13 +67,13 @@ npm run exe:debug
 npm run test:layout        # 10 万布局耗时（含宽松性能阈值护栏）/ 严格拓扑校验 / 追加 5 万老节点零位移
 npm run test:m2            # M2 前插合并严格拓扑 / 镜头补偿屏幕零位移 / 虚拟节点 / Diff hunk 解析
 npm run test:m4            # M4-B 行号区间重叠 / 20 万行大补丁栈安全 / 密集交错性能护栏 / 降级预算（11 项）
-npm run test:regression    # 真实打包 Pinia store + Mock IPC：Diff 竞态、游标偏移/空页、刷新截断>2000 不丢提交、clearSelection 复位 loading、兜底拓扑
+npm run test:regression    # 真实打包 Pinia store + Mock IPC：Diff 竞态、一致前缀游标/空页、截断刷新(>2000)、非截断交错刷新(NEW-4)、clearSelection 复位 loading、兜底拓扑
 npm run typecheck          # vue-tsc 类型检查
 npm run build              # 类型检查 + Vite 生产构建（含 conflict.worker 独立分包与 CSP 产物）
 cd src-tauri; $env:Path = "$env:USERPROFILE\.cargo\bin;$env:Path"; cargo test --lib
-# Rust 单测（共 21 项，全部在系统临时目录自建仓，不依赖本机固定路径）含：拓扑分页与游标越界保护、
-# Diff 精确 numstat 与 "---" 内容行计数、rename 口径与配置解耦、三点对比 merge-base 退出码区分、
-# 刷新新增 >2000（fast-import 3000 真实提交）截断一致切片与 addedTotal、merge-tree 超 4MiB 截断绝不判 clean、
+# Rust 单测（共 24 项，全部在系统临时目录自建仓，不依赖本机固定路径）含：拓扑分页与游标越界保护、
+# Diff 精确 numstat 与 "---" 内容行计数、详情 rename 分类与配置解耦（diff.renames=false 无 phantom DELETE）、三点对比 merge-base 退出码区分、
+# 刷新截断（>2000）与非截断交错（300 条历史分支）一致前缀 headPage 与 addedTotal、工作区超上限 capped 非零退出返回 truncated=true、merge-tree 超 4MiB 截断绝不判 clean、
 # M3 写操作/Undo CAS/外部 HEAD 漂移拒绝/特殊文件名 pathspec 字面化、M4 分叉归因，
 # 以及基于 Tauri mock runtime 的完整 IPC 参数序列化 + 外部 git 提交触发 repo-changed 事件验证
 ```
@@ -109,7 +109,7 @@ cd src-tauri; $env:Path = "$env:USERPROFILE\.cargo\bin;$env:Path"; cargo test --
 - **合并预检截断安全**：`run_git_capped` 超限杀进程后保留真实退出码并置 `truncated`（按 `\0`/`\n` 边界截断，stdin 关闭、stdout/stderr 双管道持续排空防 EPIPE、带超时杀进程树），`MergePreview.clean` 在 `truncated=true` 时强制为 `false`，UI 显示「大量冲突（已截断）」；`merge-base` 非 0/1 退出码（如 128）不再误判为「无共同祖先」。
 - **行级归因算法与线程加固**：去掉大数组 `Math.min(...arr)` 展开（20 万行补丁不爆栈）；包络扫描线 + 区间超集过滤 + 路径压缩并查集替代 O(E²) 全对合并；工作步数/行数预算超限降级；分析移入 `src/workers/conflict.worker.ts` Web Worker（8s 超时降级，关闭面板主动取消）；「紧邻」文案校准为不保证无冲突。
 - **Diff 精确统计与 Undo 安全**：hunk 内按首字符统计并另跑 `--numstat -z --no-ext-diff` 精确增删行；`rev-list` 加 `--literal-pathspecs`；`switch` Undo 校验外部终端 HEAD 漂移（不符返回 `HEAD_DRIFTED`）；子进程统一 `LC_ALL=C`、stdin null 与进程树清理。
-- **刷新与分页竞态（含二轮复审 NEW-1/2/3 收尾）**：所有早退分支统一递增 Diff 序号防过期回填，`clearSelection` 同步复位 `activeDiffLoading`/`compareDiffLoading` 防加载态永久卡死；未截断前插新提交后游标同步偏移、全重复空页自动续拉；无变化刷新不整图重排；`added` 上限 2000，超出时返回截断前真实数 `addedTotal` 并把 `headPage` 扩容为覆盖「已加载旧集+全部新增」的一致前缀切片，前端以 `headPage` 整体替换并采用其 `nextCursor/hasMore`，确保第 2001+ 条新提交零丢失且拓扑 0 违例；`loadMoreLocal` 父已加载兜底先经 `orderCommitsTopologically` 稳定拓扑排序再保位置重建；`historyRewritten` 保留已加载深度；`get_graph_page` 锁内只切片锁外解码并拒绝非法游标、防 `offset+limit` 溢出；linked worktree 定位公共 git dir 监听与 stash reflog；三点对比 `merge-base` 仅退出码 1 视为无共同祖先（128 等报真实错误），`commit_numstat_map` 显式 `-M` 与用户 `diff.renames` 配置解耦，`WorktreeOverview.truncated` 在工作区状态超 4MiB 截断时于顶栏/详情提示。
+- **刷新与分页竞态（含第二/三轮复审 NEW-1/2/3/4 收尾）**：所有早退分支统一递增 Diff 序号防过期回填，`clearSelection` 同步复位 `activeDiffLoading`/`compareDiffLoading` 防加载态永久卡死；全重复空页自动续拉、无变化刷新不整图重排；`added` 数组上限 2000，返回截断前真实数 `addedTotal`，**只要 `addedTotal > 0`（无论是否触发 `addedTruncated`）**后端就把 `headPage` 返回为覆盖「已加载旧集+全部新增」的一致前缀切片，前端统一以 `headPage` 整体替换并采用其 `nextCursor/hasMore`（不再做游标偏移或前插拼装），彻底消除 DateOrder 新增与旧历史交错时丢新提交（NEW-1）或丢旧提交（NEW-4）的问题且拓扑 0 违例；`loadMoreLocal` 父已加载兜底先经 `orderCommitsTopologically` 稳定拓扑排序再保位置重建；`historyRewritten` 保留已加载深度；`get_graph_page` 锁内只切片锁外解码并拒绝非法游标、防 `offset+limit` 溢出；linked worktree 定位公共 git dir 监听与 stash reflog；三点对比 `merge-base` 仅退出码 1 视为无共同祖先（128 等报真实错误），`commit_numstat_map` 显式 `-M` 与 `get_commit_detail` 显式 rewrite 选项均与用户 `diff.renames` 配置解耦（rename 分类一致、无 0/0 phantom DELETE），`WorktreeOverview.truncated` 在工作区状态超 4MiB 截断时正常返回（`code != 0 && !capped` 才报错）并于顶栏/详情提示。
 - **渲染与工程化**：Canvas 每帧 DPR 检测、HUD 统计活动帧总绘制耗时与空闲态、横向拖拽节点裁剪补画、布局 `laneIndex` 加速与 hint 占用检查；开启 Tauri CSP；Rust 测试全部自建仓去硬编码路径，新增 store 级竞态/分页回归测试与 Release EXE 脚本。
 
 ## 路线图状态
@@ -117,4 +117,4 @@ cd src-tauri; $env:Path = "$env:USERPROFILE\.cargo\bin;$env:Path"; cargo test --
 > **产品原则**：CommitOrbit 始终是**纯本地、零外部服务依赖的轻量单文件桌面工具**（双击 EXE 即用，不要求联网或运行其他服务）。
 > 原「对接 CodeHub 云端 API 拉取 PR」与「接入 Ollama 本地大模型解释冲突」方案已于 2026-12-31 **明确废弃**。「为什么会分叉 / 为什么会冲突」全部改由**确定性本地算法**回答。
 >
-> **截至 2026-12-31，规划中的 M1 → M2 → M3 → M4 四个里程碑已全部实现，并通过两轮代码审查加固**（`build` / `test:layout` / `test:m2` / `test:m4` 11 项 / `test:regression` 5 组 / `cargo test` 21 项全绿；第二轮复审发现的 NEW-1/NEW-2/NEW-3 与 R-1/R-2/R-3 均已修复并补回归测试）。
+> **截至 2026-12-31，规划中的 M1 → M2 → M3 → M4 四个里程碑已全部实现，并通过三轮代码审查加固**（`build` / `test:layout` / `test:m2` / `test:m4` 11 项 / `test:regression` 6 组 / `cargo test` 24 项全绿；第二轮复审 NEW-1/2/3 与 R-1/R-2/R-3、第三轮复审 NEW-4/NEW-5/NEW-6 均已修复并补回归测试）。

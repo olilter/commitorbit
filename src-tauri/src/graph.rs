@@ -91,9 +91,9 @@ pub struct RefreshResult {
     pub head_page: GraphPage,
     pub total_count: usize,
     pub history_rewritten: bool,
-    /// 单次刷新新增提交超过上限（2000）被截断时为 true，剩余提交可继续翻页加载
+    /// 单次刷新 added 数组超过上限（2000）被截断时为 true（仅标记 added 数组截断，不代表只有截断才返回一致前缀）
     pub added_truncated: bool,
-    /// 截断前真实新增提交总数（truncate 之前的 added 长度），供前端文案与合同核验
+    /// 截断前真实新增提交总数；只要 > 0，后端 headPage 就返回覆盖「已加载旧集+全部新增」的一致前缀切片
     pub added_total: usize,
 }
 
@@ -528,8 +528,9 @@ fn refresh_repository_inner(
 
     // 锁外解码新增提交与首屏历史切片，不在持有 sessions Mutex 时执行 gix 解码
     let added = decode_commits(canonical, &added_cached)?;
-    let head_limit = if added_truncated {
-        // NEW-1：覆盖「已加载旧集 + 全部新增」的一致前缀切片（受 5 万上限保护），前端以 headPage.nextCursor 续拉，绝不丢中间提交
+    let head_limit = if added_total > 0 {
+        // NEW-1 / NEW-4：只要有新增提交（无论 added 是否超 2000 截断），DateOrder 下新增都可能与旧历史交错，
+        // 统一返回覆盖「已加载旧集 + 全部新增」的一致前缀切片（受 5 万上限保护），前端整体替换并以 headPage 游标续拉
         loaded.len().saturating_add(added_total).clamp(400, MAX_LOADED_SHAS_FOR_REWRITE)
     } else if history_rewritten {
         // 历史改写恢复已加载数量的历史切片（不封顶 2000，避免把已加载几万条静默裁成 2000）
@@ -623,7 +624,11 @@ fn get_commit_detail_inner(path: &str, sha: &str) -> Result<CommitDetail, String
 
     let numstat = git_cli::commit_numstat_map(path, sha);
     let mut files = Vec::new();
-    if let Ok(changes) = repo.diff_tree_to_tree(parent_tree.as_ref(), Some(&tree), None) {
+    // NEW-6：显式开启重命名检测（与 git diff -M 默认 50% 相似度一致、不检测 copy），不读取用户 diff.renames=false，
+    // 避免详情把一次改名拆成 phantom 0/0 DELETE + ADD，同时保持与 commit_numstat_map / commit_diff 分类口径一致
+    let diff_opts =
+        gix::diff::Options::default().with_rewrites(Some(gix::diff::Rewrites::default()));
+    if let Ok(changes) = repo.diff_tree_to_tree(parent_tree.as_ref(), Some(&tree), diff_opts) {
         use gix::object::tree::diff::ChangeDetached as C;
         for ch in changes {
             let is_tree = match &ch {
@@ -954,5 +959,213 @@ mod tests {
         assert!(!res_b.head_page.has_more, "全部加载完毕后 hasMore 必须为 false");
         let b_shas: HashSet<&str> = res_b.head_page.commits.iter().map(|c| c.sha.as_str()).collect();
         assert_eq!(b_shas.len(), old_all_shas.len() + FRESH_N, "headPage 无重复提交");
+    }
+
+    #[test]
+    fn refresh_non_truncated_interleaved_returns_consistent_head_page() {
+        use std::io::Write;
+        use std::process::Stdio;
+
+        let tr = make_temp_repo("graph-refresh-interleaved");
+        let p = tr.path.to_string_lossy().to_string();
+        let canonical = AppState::canonical_key(&p).unwrap();
+
+        // 只保留 main 单链，避免 dev 分支提交干扰旧 order 下标计算
+        git_ok(&tr.path, &["update-ref", "-d", "refs/heads/dev"]);
+        let base_tip = git_ok(&tr.path, &["rev-parse", "refs/heads/main"]);
+        let base_ts: i64 = git_ok(&tr.path, &["log", "-1", "--format=%ct", &base_tip])
+            .parse::<i64>()
+            .unwrap();
+
+        let run_fast_import = |stream: &str| {
+            let mut cmd = Command::new("git");
+            cmd.current_dir(&tr.path)
+                .args(["fast-import", "--quiet"])
+                .env("LC_ALL", "C")
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            #[cfg(target_os = "windows")]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x0800_0000);
+            }
+            let mut child = cmd.spawn().unwrap();
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(stream.as_bytes())
+                .unwrap();
+            let out = child.wait_with_output().unwrap();
+            assert!(
+                out.status.success(),
+                "fast-import: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        // 旧 main 追加 600 个线性提交：k=0 为链根、k=599 为 tip，时间戳随提交顺序递增 base_ts + 10000 + k*10
+        let chain_base_ts = base_ts + 10_000;
+        let mut old_stream = String::new();
+        for k in 0..600usize {
+            let msg = format!("old chain {k}\n");
+            let ts = chain_base_ts + k as i64 * 10;
+            old_stream.push_str(&format!(
+                "commit refs/heads/main\nmark :{}\ncommitter T <t@t> {ts} +0000\ndata {}\n{msg}",
+                k + 1,
+                msg.len()
+            ));
+            if k == 0 {
+                old_stream.push_str(&format!("from {base_tip}\n\n"));
+            } else {
+                old_stream.push_str(&format!("from :{}\n\n", k));
+            }
+        }
+        old_stream.push_str("done\n");
+        run_fast_import(&old_stream);
+
+        let s_old = open_and_load(&p).unwrap();
+        assert_eq!(s_old.order.len(), 601, "600 个链提交 + 1 个初始提交");
+        let loaded_partial: Vec<String> = s_old
+            .order
+            .iter()
+            .take(400)
+            .map(|c| c.sha.clone())
+            .collect();
+        let base_old_sha = s_old.order[520].sha.clone();
+
+        // 外部拉入 300 个历史分支提交（<=2000 不截断），时间戳 BASE+1300..BASE+2107 横跨旧 old[400] 的 BASE+2000，
+        // 使新增与未加载旧提交在 DateOrder 中真实交错，且父提交时间早于所有子提交
+        const FRESH_N: usize = 300;
+        let mut fresh_stream = String::new();
+        for f in 0..FRESH_N {
+            let msg = format!("legacy branch {f}\n");
+            let ts = chain_base_ts + 1300 + (f as i64 * 27) / 10;
+            fresh_stream.push_str(&format!(
+                "commit refs/heads/legacy\nmark :{}\ncommitter T <t@t> {ts} +0000\ndata {}\n{msg}",
+                f + 1,
+                msg.len()
+            ));
+            if f == 0 {
+                fresh_stream.push_str(&format!("from {base_old_sha}\n\n"));
+            } else {
+                fresh_stream.push_str(&format!("from :{}\n\n", f));
+            }
+        }
+        fresh_stream.push_str("done\n");
+        run_fast_import(&fresh_stream);
+
+        let sessions: Arc<Mutex<SessionMap>> = Arc::new(Mutex::new(HashMap::new()));
+        sessions.lock().unwrap().insert(canonical.clone(), s_old);
+
+        let (res, _) =
+            refresh_repository_inner(&canonical, Some(loaded_partial.clone()), &sessions).unwrap();
+        assert!(!res.added_truncated, "300 <= 2000 不应标记 addedTruncated");
+        assert!(!res.history_rewritten);
+        assert_eq!(res.added_total, FRESH_N);
+        assert_eq!(res.added.len(), FRESH_N);
+        assert_eq!(
+            res.head_page.commits.len(),
+            loaded_partial.len() + FRESH_N,
+            "NEW-4：非截断新增也必须返回 loaded + addedTotal 长度的一致前缀切片"
+        );
+        assert_eq!(
+            res.head_page.next_cursor.as_deref(),
+            Some(res.head_page.commits.len().to_string().as_str())
+        );
+        assert!(res.head_page.has_more);
+
+        // 证明 added 并不是新 order 的前 300 条（确有新增落在 FRESH_N 之后且混有旧提交），旧前端游标偏移假设在此不成立
+        let added_set: HashSet<&str> = res.added.iter().map(|c| c.sha.as_str()).collect();
+        assert!(
+            res.head_page.commits[FRESH_N..]
+                .iter()
+                .any(|c| added_set.contains(c.sha.as_str())),
+            "测试夹具必须真实构成交错：部分新增提交应排在新 order 的 FRESH_N 之后"
+        );
+
+        // 从 headPage 游标翻页至结束：零重复、零丢失，全部已加载旧提交与全部新增提交都在
+        let mut seen: HashSet<String> = res
+            .head_page
+            .commits
+            .iter()
+            .map(|c| c.sha.clone())
+            .collect();
+        assert_eq!(seen.len(), res.head_page.commits.len(), "headPage 内无重复");
+        let mut cursor = res.head_page.next_cursor.clone();
+        let mut more = res.head_page.has_more;
+        while more {
+            let page =
+                get_graph_page_inner(&canonical, cursor.as_deref(), Some(500), &sessions).unwrap();
+            for c in &page.commits {
+                assert!(
+                    seen.insert(c.sha.clone()),
+                    "翻页不得与已加载重叠: {}",
+                    c.sha
+                );
+            }
+            more = page.has_more;
+            cursor = page.next_cursor;
+        }
+        assert_eq!(
+            seen.len(),
+            res.total_count,
+            "拼接后总数必须等于后端 totalCount"
+        );
+        for sha in &loaded_partial {
+            assert!(seen.contains(sha), "已加载旧提交不得丢失");
+        }
+        for sha in &added_set {
+            assert!(seen.contains(*sha), "新增提交不得丢失");
+        }
+    }
+
+    #[test]
+    fn commit_detail_detects_rename_even_when_config_disables_it() {
+        let tr = make_temp_repo("graph-detail-rename");
+        let p = tr.path.to_string_lossy().to_string();
+
+        let lines: String = (1..=100).map(|i| format!("line {i}\n")).collect();
+        fs::write(tr.path.join("many.txt"), &lines).unwrap();
+        git_ok(&tr.path, &["add", "many.txt"]);
+        git_ok(&tr.path, &["commit", "-qm", "add many.txt"]);
+
+        git_ok(&tr.path, &["mv", "many.txt", "moved.txt"]);
+        let mut edited: Vec<String> = lines.lines().map(|s| s.to_string()).collect();
+        edited[10] = "line 11 changed".to_string();
+        edited[50] = "line 51 changed".to_string();
+        fs::write(
+            tr.path.join("moved.txt"),
+            format!("{}\n", edited.join("\n")),
+        )
+        .unwrap();
+        git_ok(&tr.path, &["config", "diff.renames", "false"]);
+        git_ok(&tr.path, &["add", "-A"]);
+        git_ok(&tr.path, &["commit", "-qm", "rename with small edits"]);
+        let sha = git_ok(&tr.path, &["rev-parse", "HEAD"]);
+
+        let detail = get_commit_detail_inner(&p, &sha).unwrap();
+        let diff = git_cli::commit_diff_inner(&p, &sha).unwrap();
+        assert_eq!(diff.files.len(), 1);
+        assert_eq!(diff.files[0].change_type, "RENAME");
+        assert_eq!(
+            detail.files.len(),
+            1,
+            "详情不得多出 0/0 phantom DELETE: {:?}",
+            detail
+                .files
+                .iter()
+                .map(|f| (&f.path, &f.change_type))
+                .collect::<Vec<_>>()
+        );
+        let f = &detail.files[0];
+        assert_eq!(f.path, "moved.txt");
+        assert_eq!(f.change_type, "RENAME");
+        assert_eq!(
+            (f.additions, f.deletions),
+            (diff.files[0].additions, diff.files[0].deletions)
+        );
     }
 }
