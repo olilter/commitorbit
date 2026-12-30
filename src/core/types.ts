@@ -121,8 +121,10 @@ export interface RefreshResult {
   totalCount: number
   historyRewritten: boolean
   addedTruncated?: boolean
-  /** 截断前真实新增提交总数（added 数组上限 2000）；只要 addedTotal > 0，headPage 即为一致前缀切片，前端须用其整体替换重建游标 */
+  /** 截断前真实新增提交总数（added 数组上限 2000）；addedTotal > 0 且 !addedIsPrefix 时 headPage 为一致前缀切片 */
   addedTotal?: number
+  /** R4-1：added 未截断且恰好是新 order 前缀（未与未加载旧历史交错）时为 true，前端可增量前插 added 并偏移游标 added.length */
+  addedIsPrefix?: boolean
 }
 
 export interface RepoChangedPayload {

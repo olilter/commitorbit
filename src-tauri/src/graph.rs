@@ -91,10 +91,13 @@ pub struct RefreshResult {
     pub head_page: GraphPage,
     pub total_count: usize,
     pub history_rewritten: bool,
-    /// 单次刷新 added 数组超过上限（2000）被截断时为 true（仅标记 added 数组截断，不代表只有截断才返回一致前缀）
+    /// 单次刷新 added 数组超过上限（2000）被截断时为 true
     pub added_truncated: bool,
-    /// 截断前真实新增提交总数；只要 > 0，后端 headPage 就返回覆盖「已加载旧集+全部新增」的一致前缀切片
+    /// 截断前真实新增提交总数；addedTotal > 0 且 !addedIsPrefix 时 headPage 返回覆盖「已加载旧集+全部新增」的一致前缀切片
     pub added_total: usize,
+    /// R4-1：added 未截断且恰好是新 order 的前 addedTotal 条（纯前缀新增、未与未加载旧历史交错）时为 true；
+    /// 此时前端可直接前插 added 并按 added.length 偏移游标，后端 headPage 保持轻量首屏切片即可
+    pub added_is_prefix: bool,
 }
 
 #[derive(Clone)]
@@ -519,23 +522,34 @@ fn refresh_repository_inner(
         }
     };
 
-    // added_total 记录截断前真实新增总数；added 数组本身上限 2000，其余通过一致前缀 headPage 与分页游标连续下发
+    // added_total 记录截断前真实新增总数；added 数组本身上限 2000，非前缀时通过一致前缀 headPage 与分页游标连续下发
     let added_total = added_cached.len();
     let added_truncated = added_total > MAX_REFRESH_ADDED;
+    // R4-1：仅当新增未截断且全部占据新 order 的头部区间（前 added_total 条全是新增）时，前插拼装才不会漏掉交错旧提交
+    let added_is_prefix = !added_truncated
+        && new_session.order.len() >= added_total
+        && new_session.order[..added_total]
+            .iter()
+            .zip(added_cached.iter())
+            .all(|(a, b)| a.sha == b.sha);
     if added_truncated {
         added_cached.truncate(MAX_REFRESH_ADDED);
     }
 
     // 锁外解码新增提交与首屏历史切片，不在持有 sessions Mutex 时执行 gix 解码
     let added = decode_commits(canonical, &added_cached)?;
-    let head_limit = if added_total > 0 {
-        // NEW-1 / NEW-4：只要有新增提交（无论 added 是否超 2000 截断），DateOrder 下新增都可能与旧历史交错，
-        // 统一返回覆盖「已加载旧集 + 全部新增」的一致前缀切片（受 5 万上限保护），前端整体替换并以 headPage 游标续拉
-        loaded.len().saturating_add(added_total).clamp(400, MAX_LOADED_SHAS_FOR_REWRITE)
+    let head_limit = if added_total > 0 && !added_is_prefix {
+        // NEW-1 / NEW-4：非前缀（新增与未加载旧历史交错）或 added 截断时，
+        // 返回覆盖「已加载旧集 + 全部新增」的一致前缀切片（受 5 万上限保护），前端整体替换并以 headPage 游标续拉
+        loaded
+            .len()
+            .saturating_add(added_total)
+            .clamp(400, MAX_LOADED_SHAS_FOR_REWRITE)
     } else if history_rewritten {
         // 历史改写恢复已加载数量的历史切片（不封顶 2000，避免把已加载几万条静默裁成 2000）
         loaded.len().clamp(400, MAX_LOADED_SHAS_FOR_REWRITE)
     } else {
+        // R4-1：纯前缀新增或零新增时前端走增量前插 / 原地更新，无需大切片；headPage 封顶 2000 避免每次监听解码数万提交
         loaded.len().clamp(400, MAX_REFRESH_ADDED)
     };
     let head_page = build_page(canonical, 0, head_limit, &new_session)?;
@@ -556,6 +570,7 @@ fn refresh_repository_inner(
             history_rewritten,
             added_truncated,
             added_total,
+            added_is_prefix,
         },
         git_dir,
     ))
@@ -902,6 +917,7 @@ mod tests {
         // 场景 A：旧历史未全部加载（loadedShas 仅部分提交，对应前端 nextCursor 非空），新增 3000 > 2000 触发 addedTruncated
         let (res_a, _) = refresh_repository_inner(&canonical, Some(old_partial_shas.clone()), &sessions).unwrap();
         assert!(res_a.added_truncated && !res_a.history_rewritten);
+        assert!(!res_a.added_is_prefix, "截断时 addedIsPrefix 必须为 false");
         assert_eq!(res_a.added_total, FRESH_N, "addedTotal 必须是截断前真实新增数");
         assert_eq!(res_a.added.len(), MAX_REFRESH_ADDED, "added 数组仍限制在 2000 条");
         assert_eq!(res_a.head_page.commits.len(), old_partial_shas.len() + FRESH_N);
@@ -953,6 +969,7 @@ mod tests {
 
         let (res_b, _) = refresh_repository_inner(&canonical, Some(old_all_shas.clone()), &sessions).unwrap();
         assert!(res_b.added_truncated && !res_b.history_rewritten);
+        assert!(!res_b.added_is_prefix);
         assert_eq!(res_b.added_total, FRESH_N);
         assert_eq!(res_b.head_page.commits.len(), old_all_shas.len() + FRESH_N, "全部旧历史已加载时须一次覆盖全部新提交");
         assert_eq!(res_b.head_page.next_cursor, None);
@@ -1063,6 +1080,7 @@ mod tests {
         let (res, _) =
             refresh_repository_inner(&canonical, Some(loaded_partial.clone()), &sessions).unwrap();
         assert!(!res.added_truncated, "300 <= 2000 不应标记 addedTruncated");
+        assert!(!res.added_is_prefix, "NEW-4：与旧历史交错的非截断新增 addedIsPrefix 必须为 false");
         assert!(!res.history_rewritten);
         assert_eq!(res.added_total, FRESH_N);
         assert_eq!(res.added.len(), FRESH_N);
@@ -1120,6 +1138,151 @@ mod tests {
         for sha in &added_set {
             assert!(seen.contains(*sha), "新增提交不得丢失");
         }
+    }
+
+    #[test]
+    fn refresh_pure_prefix_sets_added_is_prefix_with_small_head_page() {
+        use std::io::Write;
+        use std::process::Stdio;
+
+        let tr = make_temp_repo("graph-refresh-prefix-50k");
+        let p = tr.path.to_string_lossy().to_string();
+        let canonical = AppState::canonical_key(&p).unwrap();
+        git_ok(&tr.path, &["update-ref", "-d", "refs/heads/dev"]);
+        let base_tip = git_ok(&tr.path, &["rev-parse", "refs/heads/main"]);
+        let base_ts: i64 = git_ok(&tr.path, &["log", "-1", "--format=%ct", &base_tip])
+            .parse::<i64>()
+            .unwrap();
+
+        let run_fast_import = |stream: &str| {
+            let mut cmd = Command::new("git");
+            cmd.current_dir(&tr.path)
+                .args(["fast-import", "--quiet"])
+                .env("LC_ALL", "C")
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            #[cfg(target_os = "windows")]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x0800_0000);
+            }
+            let mut child = cmd.spawn().unwrap();
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(stream.as_bytes())
+                .unwrap();
+            let out = child.wait_with_output().unwrap();
+            assert!(
+                out.status.success(),
+                "fast-import: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        // 构造 50,000 个时间戳严格递增的线性旧提交（空 tree 复用父 tree，fast-import 秒级完成）
+        const OLD_N: usize = 50_000;
+        let mut old_stream = String::new();
+        for k in 0..OLD_N {
+            let msg = format!("old {k}\n");
+            let ts = base_ts + 10_000 + k as i64;
+            old_stream.push_str(&format!(
+                "commit refs/heads/main\nmark :{}\ncommitter T <t@t> {ts} +0000\ndata {}\n{msg}",
+                k + 1,
+                msg.len()
+            ));
+            if k == 0 {
+                old_stream.push_str(&format!("from {base_tip}\n\n"));
+            } else {
+                old_stream.push_str(&format!("from :{}\n\n", k));
+            }
+        }
+        old_stream.push_str("done\n");
+        run_fast_import(&old_stream);
+
+        let s_old = open_and_load(&p).unwrap();
+        assert_eq!(s_old.order.len(), OLD_N + 1);
+        // 前端最多传 50,000 个 loadedShas（R4-3 的 5 万已加载边界）
+        let loaded_50k: Vec<String> = s_old
+            .order
+            .iter()
+            .take(50_000)
+            .map(|c| c.sha.clone())
+            .collect();
+        let oldest_loaded_sha = loaded_50k.last().unwrap().clone();
+
+        // 外部纯前缀新增 5 个提交（时间戳远大于全部旧提交，新 order 前 5 条全部是新增）
+        const FRESH_N: usize = 5;
+        let mut fresh_stream = String::new();
+        for f in 0..FRESH_N {
+            let msg = format!("fresh {f}\n");
+            let ts = base_ts + 1_000_000 + f as i64;
+            fresh_stream.push_str(&format!(
+                "commit refs/heads/topic\nmark :{}\ncommitter T <t@t> {ts} +0000\ndata {}\n{msg}",
+                f + 1,
+                msg.len()
+            ));
+            if f == 0 {
+                fresh_stream.push_str(&format!("from {}\n\n", s_old.order[0].sha));
+            } else {
+                fresh_stream.push_str(&format!("from :{}\n\n", f));
+            }
+        }
+        fresh_stream.push_str("done\n");
+        run_fast_import(&fresh_stream);
+
+        let sessions: Arc<Mutex<SessionMap>> = Arc::new(Mutex::new(HashMap::new()));
+        sessions.lock().unwrap().insert(canonical.clone(), s_old);
+
+        let (res, _) =
+            refresh_repository_inner(&canonical, Some(loaded_50k.clone()), &sessions).unwrap();
+        assert!(res.added_is_prefix, "纯前缀新增必须标记 addedIsPrefix=true");
+        assert!(!res.added_truncated && !res.history_rewritten);
+        assert_eq!(res.added_total, FRESH_N);
+        assert_eq!(res.added.len(), FRESH_N);
+        assert_eq!(
+            res.head_page.commits.len(),
+            MAX_REFRESH_ADDED,
+            "R4-1：前缀新增时 headPage 应封顶 2000 而非解码/下发 50,005 条"
+        );
+        assert!(res.head_page.has_more);
+
+        // 模拟前端快路径：[...added, ...loaded_50k] 后游标从 50,000 偏移到 50,005，继续翻页至末尾零缺口零重复
+        let mut seen: HashSet<String> = res.added.iter().map(|c| c.sha.clone()).collect();
+        for sha in &loaded_50k {
+            assert!(seen.insert(sha.clone()), "added 不得与已加载旧集重复");
+        }
+        assert_eq!(seen.len(), 50_000 + FRESH_N);
+        assert!(
+            seen.contains(&oldest_loaded_sha),
+            "最旧已加载提交不得被挤出"
+        );
+
+        let mut cursor: Option<String> = Some(format!("{}", loaded_50k.len() + FRESH_N));
+        loop {
+            let page =
+                get_graph_page_inner(&canonical, cursor.as_deref(), Some(5000), &sessions).unwrap();
+            for c in &page.commits {
+                assert!(
+                    seen.insert(c.sha.clone()),
+                    "快路径游标续拉不得产生重复: {}",
+                    c.sha
+                );
+            }
+            if !page.has_more {
+                break;
+            }
+            cursor = page.next_cursor;
+        }
+        assert_eq!(
+            seen.len(),
+            res.total_count,
+            "快路径游标偏移后续拉必须覆盖全部 {} 个提交（含被前端 5 万截断未传的剩余旧提交）",
+            res.total_count
+        );
     }
 
     #[test]

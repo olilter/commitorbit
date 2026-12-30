@@ -788,6 +788,30 @@ export const useGraphStore = defineStore('graph', () => {
       defaultBranch.value = res.info.defaultBranch
       worktree.value = wt
 
+      // 无新增或拓扑/徽标/虚拟节点集合未变时：只原地更新虚拟节点文案，不全量重排
+      const updateVirtualNodesInPlace = (nextReal: CompactCommit[]) => {
+        const nextDisplay = composeDisplayCommits(nextReal, wt, stashes.value, res.info.headSha)
+        for (let i = 0; i < nextDisplay.length; i++) {
+          const vc = nextDisplay[i]
+          if (!vc.virtual) break
+          const idx = layout.value?.bySha.get(vc.sha)
+          if (idx !== undefined && layout.value) {
+            const node = layout.value.nodes[idx]
+            if (node) {
+              node.subject = vc.subject
+              node.tags = vc.refs ? vc.refs.slice() : []
+            }
+          }
+          commits.value[i] = vc
+        }
+        bump()
+      }
+
+      const addedTotal = res.addedTotal ?? res.added.length
+      const hasAdded = res.addedTruncated || addedTotal > 0 || res.added.length > 0
+      // R4-1：仅当后端确认 added 未截断且为新 order 纯前缀时，前插 added 才不会跳过交错在其中的未加载旧提交
+      const prefixFastPath = hasAdded && !res.addedTruncated && res.addedIsPrefix === true
+
       if (res.historyRewritten) {
         // rebase / amend / reset 导致已加载提交消失：后端按已加载数量恢复历史切片（不再静默裁到 2000）
         const nextReal = res.headPage.commits
@@ -800,13 +824,58 @@ export const useGraphStore = defineStore('graph', () => {
         selectedShas.value = selectedShas.value.filter(s => isVirtualSha(s) || commitMap.has(s))
         void refreshSelectionDiffs()
         lastSyncText.value = `检测到历史改写，已恢复 ${nextReal.length} 个已加载提交并安全重排`
-      } else if (res.addedTruncated || (res.addedTotal ?? res.added.length) > 0 || res.added.length > 0) {
-        // NEW-1 / NEW-4：只要存在新增提交，DateOrder 下新增都可能与未加载旧历史交错（即使 added 未超 2000 截断），
-        // 严禁按 freshAdded.length 偏移游标或拼接 [...freshAdded, ...realOld]（会永久跳过区间内的未加载旧提交）。
-        // 后端在 addedTotal > 0 时统一返回覆盖「已加载旧集 + 全部新增」的一致前缀 headPage（上限 5 万），
-        // 前端以 headPage.commits 整体替换重建并采用 headPage.nextCursor/hasMore，后续翻页从同一游标连续拉取、零缺口。
+      } else if (prefixFastPath) {
+        // R4-1 / R4-3 前缀快路径：增量前插 freshAdded，commitMap 不清空（保留全部已加载旧提交、5 万上限也不挤出最旧提交、选区自然保留）
+        const seen = new Set(realOld.map(c => c.sha))
+        const freshAdded: CompactCommit[] = []
+        for (const c of res.added) {
+          if (!seen.has(c.sha)) {
+            seen.add(c.sha)
+            freshAdded.push(c)
+          }
+        }
+        for (const c of freshAdded) commitMap.set(c.sha, c)
+        const nextReal = [...freshAdded, ...realOld]
+
+        // added 恰好占满新 order 头部 freshAdded.length 个位置，旧游标同步偏移该长度即可连续翻页、零缺口
+        if (nextCursor.value !== null) {
+          const curOffset = Number(nextCursor.value)
+          if (Number.isFinite(curOffset)) {
+            const shifted = curOffset + freshAdded.length
+            nextCursor.value = String(shifted)
+            hasMore.value = shifted < res.totalCount
+          }
+        }
+
+        const nextVirtualSig = composeDisplayCommits(nextReal, wt, stashes.value, res.info.headSha)
+          .filter(c => c.virtual).map(c => c.sha).join('|')
+        if (freshAdded.length > 0 || prevRefSig !== newRefSig || prevVirtualSig !== nextVirtualSig) {
+          rebuildLocalPreserving(nextReal, true)
+        } else {
+          updateVirtualNodesInPlace(nextReal)
+        }
+
+        if (fromWatch) {
+          autoSyncCount.value += 1
+          if (freshAdded.length > 0 || prevRefSig !== newRefSig) {
+            lastSyncText.value = freshAdded.length > 0
+              ? `自动生长 +${freshAdded.length} 个提交`
+              : '已自动同步分支引用'
+          } else {
+            lastSyncText.value = '已自动同步工作区状态'
+          }
+        } else {
+          lastSyncText.value = freshAdded.length > 0 ? `新增 ${freshAdded.length} 个提交` : '已刷新（拓扑无变化）'
+        }
+
+        // R4-2：选区未变时不重取普通提交 Diff（避免加载闪烁）；仅选中工作区虚拟节点时同步工作区 Diff
+        if (selectedShas.value[0] === WORKTREE_SHA) {
+          void refreshSelectionDiffs()
+        }
+      } else if (hasAdded) {
+        // NEW-1 / NEW-4 非前缀/截断兜底：DateOrder 下新增与未加载旧历史交错或 added 超 2000 截断时，
+        // 严禁按 freshAdded.length 偏移游标（会跳过交错区间内的旧提交），改用后端 headPage 一致前缀切片整体替换重建。
         const nextReal = res.headPage.commits
-        const addedTotal = res.addedTotal ?? res.added.length
         commitMap.clear()
         for (const c of nextReal) commitMap.set(c.sha, c)
         nextCursor.value = res.headPage.nextCursor
@@ -814,7 +883,8 @@ export const useGraphStore = defineStore('graph', () => {
         rebuildLocalPreserving(nextReal, true)
         const prevSel = selectedShas.value.join('|')
         selectedShas.value = selectedShas.value.filter(s => isVirtualSha(s) || commitMap.has(s))
-        if (selectedShas.value.join('|') !== prevSel || selectedShas.value[0] === WORKTREE_SHA || addedTotal > 0) {
+        // R4-2：仅选区实际变化或选中工作区节点时重取 Diff，不因 addedTotal > 0 无条件重取
+        if (selectedShas.value.join('|') !== prevSel || selectedShas.value[0] === WORKTREE_SHA) {
           void refreshSelectionDiffs()
         }
         if (fromWatch) {
@@ -837,22 +907,7 @@ export const useGraphStore = defineStore('graph', () => {
         if (prevRefSig !== newRefSig || prevVirtualSig !== nextVirtualSig) {
           rebuildLocalPreserving(nextReal, true)
         } else {
-          // 无新增提交且拓扑/徽标/虚拟节点集合未变（如纯 git add 改 index）：只原地更新虚拟节点文案，不全量重排
-          const nextDisplay = composeDisplayCommits(nextReal, wt, stashes.value, res.info.headSha)
-          for (let i = 0; i < nextDisplay.length; i++) {
-            const vc = nextDisplay[i]
-            if (!vc.virtual) break
-            const idx = layout.value?.bySha.get(vc.sha)
-            if (idx !== undefined && layout.value) {
-              const node = layout.value.nodes[idx]
-              if (node) {
-                node.subject = vc.subject
-                node.tags = vc.refs ? vc.refs.slice() : []
-              }
-            }
-            commits.value[i] = vc
-          }
-          bump()
+          updateVirtualNodesInPlace(nextReal)
         }
 
         if (fromWatch) {

@@ -1,10 +1,11 @@
 // 报告回归测试：打包真实 Pinia store（仅 Mock services/git IPC 层），验证：
 // - P2-4：取消选择到空选区、双虚拟节点早退、Stash 消失时，过期慢 IPC Diff 响应不得回填覆盖
-// - P2-5：外部新增分支提交后采用一致前缀 headPage 游标续拉；loadMoreLocal 自动跳过全重复空页且保持拓扑
+// - P2-5：外部纯前缀新增（addedIsPrefix=true）增量前插并按 freshAdded.length 偏移游标；loadMoreLocal 自动跳过全重复空页且保持拓扑
 // - NEW-1：单次刷新新增 >2000（2500 / 3000）触发 addedTruncated 时，nextCursor 非空/null 下均不丢提交且拓扑 0 违例
 // - NEW-2：Diff / 对比 Diff 加载中 clearSelection() 立即复位 loading，且旧请求 resolve 后不回填、不卡死
 // - NEW-3：loadMoreLocal parentAlreadyLoaded 兜底重建后新提交排在父节点之前，拓扑 0 违例
-// - NEW-4：非截断新增（<=2000）与未加载旧历史时间戳交错时，统一走一致前缀 headPage 替换，旧/新提交均零丢失
+// - NEW-4：非截断但非前缀新增（addedIsPrefix=false）与旧历史交错时走一致前缀 headPage 替换，旧/新提交零丢失且不额外重取 Diff
+// - R4-1/R4-2/R4-3：5 万已加载 + 1 纯前缀新增走增量快路径（不丢最旧提交、选区保留、游标 +1、小载荷、不重取 Diff）
 import { build } from 'esbuild'
 import { mkdtempSync, writeFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -143,12 +144,12 @@ const mkRepoInfo = (headSha, stashes = []) => ({
   assert(store.activeDiff?.headLabel === 'FRESH', 'case1d 最新请求的 Diff 必须正常生效')
 }
 
-// ===================== 用例组 2：P2-5 一致前缀游标推进 + 空页连续拉取 =====================
+// ===================== 用例组 2：P2-5 / R4-1 纯前缀增量前插游标偏移 + 空页连续拉取 =====================
 {
   // 初始后端 order：0..10399 共 10,400 个提交；初始加载前 400 条
   const oldOrder = Array.from({ length: 10400 }, (_, i) => mkCommit(i, i + 1 < 10400 ? i + 1 : null))
   const loaded0 = oldOrder.slice(0, 400)
-  // 外部新增 1000 个新分支提交（模拟位于 order 头部区间的新提交 sha 段 10000..10999）
+  // 外部新增 1000 个新分支提交，全部位于新 order 头部（纯前缀，未与旧提交交错）
   const fresh1000 = Array.from({ length: 1000 }, (_, k) => {
     const idx = 10500 + k
     return mkCommit(idx, k === 0 ? 50 : idx + 1)
@@ -162,12 +163,14 @@ const mkRepoInfo = (headSha, stashes = []) => ({
     fetchWorktreeOverview: async () => ({ hasChanges: false, staged: 0, unstaged: 0, untracked: 0, untrackedPaths: [] }),
     stopRepositoryWatch: async () => {},
     listUndoStack: async () => [],
-    refreshRepository: async (_p, loadedShas) => {
-      const headLimit = Math.min(50000, Math.max(400, loadedShas.length + fresh1000.length))
+    refreshRepository: async () => {
+      // R4-1：前缀新增时后端只下发轻量 headPage（非 1100+ 条一致大切片），前端走增量前插而非替换
+      const headLimit = 400
       return {
         info: mkRepoInfo(fresh1000[0].sha),
         added: fresh1000,
         addedTotal: fresh1000.length,
+        addedIsPrefix: true,
         headPage: { commits: fullOrder.slice(0, headLimit), nextCursor: String(headLimit), hasMore: true },
         totalCount: fullOrder.length,
         historyRewritten: false,
@@ -181,8 +184,8 @@ const mkRepoInfo = (headSha, stashes = []) => ({
   assert(store.nextCursor === '400' && store.totalLoaded === 400, '前置：初始加载 400，游标 400')
 
   await store.performRefresh(false)
-  assert(store.totalLoaded === 1400, `一致切片替换后已加载应为 1400，实际 ${store.totalLoaded}`)
-  assert(store.nextCursor === '1400', `一致切片替换后游标应采用 headPage.nextCursor=1400，实际 ${store.nextCursor}`)
+  assert(store.totalLoaded === 1400, `前缀增量前插后已加载应为 1400（而非 headPage 的 400），实际 ${store.totalLoaded}`)
+  assert(store.nextCursor === '1400', `前插 1000 后游标应由 400 偏移到 1400，实际 ${store.nextCursor}`)
 
   // 正常后端分页 mock：按 fullOrder 切片返回
   let customFetch = null
@@ -298,7 +301,8 @@ function countLayoutTopoViolations(store) {
           },
           totalCount: fullOrder.length,
           historyRewritten: false,
-          addedTruncated: true
+          addedTruncated: true,
+          addedIsPrefix: false
         }
       },
       fetchGraphPage: async (_p, cursor, limit) => {
@@ -454,6 +458,7 @@ function countLayoutTopoViolations(store) {
       fullOrder.push(oldOrder[oi])
     }
 
+    let diffFetchCalls = 0
     globalThis.__git = {
       openLocalRepository: async () => [mkRepoInfo(loaded0[0].sha), {
         commits: loaded0,
@@ -464,7 +469,7 @@ function countLayoutTopoViolations(store) {
       stopRepositoryWatch: async () => {},
       listUndoStack: async () => [],
       fetchCommitDetail: async (sha) => ({ sha, parents: [], author: '', email: '', time: 1, message: 'm', files: [] }),
-      fetchCommitDiff: async (_p, sha) => emptyDiff(sha),
+      fetchCommitDiff: async (_p, sha) => { diffFetchCalls++; return emptyDiff(sha) },
       compareCommits: async () => emptyDiff('cmp'),
       analyzeDivergence: async () => { throw new Error('not expected in group 6') },
       refreshRepository: async (_p, loadedShas) => {
@@ -475,6 +480,7 @@ function countLayoutTopoViolations(store) {
           info: mkRepoInfo(fresh[0].sha),
           added: fresh.slice(0, 2000),
           addedTotal: freshN,
+          addedIsPrefix: false,
           headPage: {
             commits: pageCommits,
             nextCursor: hasMore ? String(headLimit) : null,
@@ -499,7 +505,13 @@ function countLayoutTopoViolations(store) {
     const store = await makeStore()
     await store.openRepo('E:/mock-repo')
     store.selectSingle(oldOrder[10].sha)
+    await new Promise(r => setTimeout(r, 30))
+    const diffCallsBeforeRefresh = diffFetchCalls
     await store.performRefresh(false)
+    await new Promise(r => setTimeout(r, 30))
+
+    // R4-2：非前缀整体替换后选区未变，不应额外重取普通提交 Diff
+    assert(diffFetchCalls === diffCallsBeforeRefresh, `${tag} 选区未变时刷新不应重取 Diff（R4-2），刷新前 ${diffCallsBeforeRefresh} 次、刷新后 ${diffFetchCalls} 次`)
 
     // 刷新后必须与后端一致前缀切片完全一致（而不是 [freshAdded, ...realOld] 拼装），且保留仍在切片内的选区
     const expectedHeadLimit = Math.min(50000, Math.max(400, loadedCount + freshN))
@@ -529,6 +541,115 @@ function countLayoutTopoViolations(store) {
   }
 }
 
+// ===================== 用例组 7：R4-1 / R4-2 / R4-3 5 万已加载纯前缀快路径 =====================
+{
+  const cases = [
+    { oldLen: 50200, loadedCount: 50000, cursorNull: false },
+    { oldLen: 50000, loadedCount: 50000, cursorNull: true }
+  ]
+  const { makeStore } = await import(pathToFileURL(outFile).href + '?v=7')
+
+  for (let ci = 0; ci < cases.length; ci++) {
+    const { oldLen, loadedCount, cursorNull } = cases[ci]
+    const tag = `case7-r4-prefix-fastpath-${ci}`
+    const oldOrder = Array.from({ length: oldLen }, (_, i) => mkCommit(i, i + 1 < oldLen ? i + 1 : null))
+    const loaded0 = oldOrder.slice(0, loadedCount)
+    const fresh1 = {
+      sha: shaOf(900000 + ci),
+      parents: [oldOrder[0].sha],
+      author: 't',
+      time: 1900000000,
+      subject: 'fresh tip commit'
+    }
+    const fullOrder = [fresh1, ...oldOrder]
+
+    let diffFetchCalls = 0
+    let lastPayloadBytes = 0
+    let lastHeadPageLen = 0
+    const requestedCursors = []
+    globalThis.__git = {
+      openLocalRepository: async () => [mkRepoInfo(oldOrder[0].sha), {
+        commits: loaded0,
+        nextCursor: cursorNull ? null : String(loadedCount),
+        hasMore: !cursorNull
+      }],
+      fetchWorktreeOverview: async () => ({ hasChanges: false, staged: 0, unstaged: 0, untracked: 0, untrackedPaths: [], truncated: false }),
+      stopRepositoryWatch: async () => {},
+      listUndoStack: async () => [],
+      fetchCommitDetail: async (sha) => ({ sha, parents: [], author: '', email: '', time: 1, message: 'm', files: [] }),
+      fetchCommitDiff: async (_p, sha) => { diffFetchCalls++; return emptyDiff(sha) },
+      compareCommits: async () => emptyDiff('cmp'),
+      analyzeDivergence: async () => { throw new Error('not expected in group 7') },
+      refreshRepository: async () => {
+        // 与后端 R4-1 行为一致：addedIsPrefix=true 时 headPage 封顶 2000，不再下发 5 万条大切片
+        const headCommits = fullOrder.slice(0, 2000)
+        const payload = {
+          info: mkRepoInfo(fresh1.sha),
+          added: [fresh1],
+          addedTotal: 1,
+          addedIsPrefix: true,
+          headPage: {
+            commits: headCommits,
+            nextCursor: '2000',
+            hasMore: true
+          },
+          totalCount: fullOrder.length,
+          historyRewritten: false,
+          addedTruncated: false
+        }
+        lastPayloadBytes = Buffer.byteLength(JSON.stringify(payload))
+        lastHeadPageLen = headCommits.length
+        return payload
+      },
+      fetchGraphPage: async (_p, cursor, limit) => {
+        requestedCursors.push(cursor)
+        const start = Number(cursor)
+        const slice = fullOrder.slice(start, start + limit)
+        return {
+          commits: slice,
+          nextCursor: start + slice.length < fullOrder.length ? String(start + slice.length) : null,
+          hasMore: start + slice.length < fullOrder.length
+        }
+      }
+    }
+
+    const store = await makeStore()
+    await store.openRepo('E:/mock-repo')
+    const oldestLoadedSha = loaded0[loadedCount - 1].sha
+    store.selectSingle(oldestLoadedSha)
+    await new Promise(r => setTimeout(r, 30))
+    const diffCallsBefore = diffFetchCalls
+
+    // 模拟 liveWatch 自动触发的刷新（fromWatch = true）
+    const t0 = performance.now()
+    await store.performRefresh(true)
+    await new Promise(r => setTimeout(r, 30))
+    const elapsedMs = performance.now() - t0
+
+    assert(lastHeadPageLen <= 2000, `${tag} 后端 headPage 应为轻量切片，实际 ${lastHeadPageLen}`)
+    assert(lastPayloadBytes < 1024 * 1024, `${tag} R4-1 前缀刷新载荷应远小于 7.71MB（<1MB），实际 ${lastPayloadBytes} 字节`)
+    assert(store.totalLoaded === loadedCount + 1, `${tag} R4-3 已加载应为 ${loadedCount + 1}（最旧提交不被挤出），实际 ${store.totalLoaded}`)
+    const realShas = store.commits.filter(c => !c.virtual).map(c => c.sha)
+    assert(realShas.includes(oldestLoadedSha), `${tag} 最旧已加载提交不得被挤出`)
+    assert(realShas[0] === fresh1.sha, `${tag} 新提交应增量前插到已加载头部`)
+    assert(store.selectedShas.includes(oldestLoadedSha), `${tag} 最旧提交的选区应完整保留`)
+    assert(diffFetchCalls === diffCallsBefore, `${tag} R4-2 普通提交选区未变时刷新不得重取 Diff（前 ${diffCallsBefore} / 后 ${diffFetchCalls}）`)
+    assert(countLayoutTopoViolations(store) === 0, `${tag} 前缀快路径重建后拓扑违例必须为 0`)
+
+    if (cursorNull) {
+      assert(store.nextCursor === null && !store.hasMore, `${tag} 原游标 null 时前插后仍应 nextCursor=null、hasMore=false`)
+    } else {
+      assert(store.nextCursor === String(loadedCount + 1), `${tag} 游标应从 ${loadedCount} 偏移到 ${loadedCount + 1}，实际 ${store.nextCursor}`)
+      requestedCursors.length = 0
+      await store.loadMoreLocal()
+      assert(requestedCursors.includes(String(loadedCount + 1)), `${tag} 续拉应从偏移后的游标 ${loadedCount + 1} 开始，实际请求游标 ${requestedCursors.join(',')}`)
+      assert(store.totalLoaded > loadedCount + 1, `${tag} 续拉后应加载更多提交`)
+      assert(countLayoutTopoViolations(store) === 0, `${tag} 续拉后拓扑违例必须为 0`)
+    }
+    console.log(`[R4-1] ${tag}: headPage=${lastHeadPageLen} 条, 载荷=${(lastPayloadBytes / 1024).toFixed(1)} KiB, performRefresh=${elapsedMs.toFixed(1)} ms`)
+  }
+}
+
 console.log(JSON.stringify({
   ok: true,
   suite: 'test:regression',
@@ -538,7 +659,8 @@ console.log(JSON.stringify({
     'NEW-1-refresh-added-truncated-contract',
     'NEW-2-clear-selection-loading-reset',
     'NEW-3-loadmore-topology-guard',
-    'NEW-4-refresh-nontruncated-interleaved'
+    'NEW-4-refresh-nontruncated-interleaved',
+    'R4-1-prefix-fastpath-payload-cursor-selection'
   ]
 }))
 rmSync(tmp, { recursive: true, force: true })
