@@ -1,9 +1,9 @@
 # CommitOrbit（星轨）项目指令（AGENTS.md）
 
 > 本文件是本项目的持久上下文，AI 助手在新对话开始工作前**必须先完整阅读**。
-> 最后更新：2026-12-30（M1 完成时）。
-> 与用户交流使用中文；用户是本科生（Git 基础尚在系统学习中），涉及 Git 底层概念时多用类比与图示解释。
-> 动手改代码前先核对第八节「已踩过的坑」，避免重复犯错。
+> 最后更新：2026-12-31（M1/M2 已完成并全量验收通过；路线图已调整为纯本地 M3 → M4，M3 待新对话开工）。
+> 与用户交流使用中文；用户是本科生（Git 基础尚在系统学习中），涉及 Git 底层概念（如分支指针、merge-base、reflog、CAS update-ref）时多用类比与图示解释。
+> 动手改代码前先核对第八节「已踩过的坑」，避免重复犯错；下一步做什么直接看第十节「下一步路线图」与第十一节「开场白」。
 
 ---
 
@@ -21,7 +21,11 @@
     2. **三方合并冲突预检红/绿弧**（把源/目标分支关系预判画出来）。
     3. **工作区未提交改动与 Stash 虚拟节点入图**（本地独占，云端图谱画不出来）。
     4. `.git` 文件监听驱动的**实时生长图谱**（外部终端 `git commit` 后节点自动长出，无需手动刷新）。
-    5. 远期（M4）：可选对接 CodeHub 云端拉 PR 评审弧、本地 Ollama「框选两个分叉问 AI 为什么会冲突」。
+    5. **本地可解释的冲突与分叉归因**：预检红/绿弧之上，进一步高亮引入冲突的提交路径、定位两边同时修改的行号区间（纯本地确定性算法，见第十节 M3-C / M4）。
+- **纯本地轻量铁律（2026-12-31 用户明确拍板，后续不要擅自推翻或加回）**：
+  - CommitOrbit 是**纯本地、零外部服务依赖的单文件 EXE 工具**，双击即跑，不要求联网、不要求 CodeHub 后端运行、不要求 Ollama 运行。
+  - **已明确废弃**：① 对接 CodeHub 云端 REST API 拉 PR 评审弧（云端平台仍在打磨，鉴权/接口版本耦合违背本地工具定位）；② 接入 Ollama 或任何大模型做 AI 冲突解释（数 GB 模型与显存开销不轻量，且生成式幻觉对 Git 初学者有误导风险）。
+  - 后续所有「为什么分叉 / 为什么冲突」能力一律用 Git 原生数据 + 本地确定性算法实现。
 - **品牌标识配置**：`productName: CommitOrbit`，窗口标题 `CommitOrbit · 星轨`，`identifier: com.commitorbit.desktop`，npm 包名 `commitorbit`，Rust lib 名 `commitorbit_lib`。
 
 ---
@@ -36,7 +40,7 @@
 - **C++ 构建工具**：MSVC 已安装在 `D:\vs`（Tauri 链接正常）；Windows 11 自带 WebView2 运行时。
 - **核心依赖版本**（锁在 `Cargo.toml` / `package.json`）：
   - 前端：Vue 3.5 + TypeScript 5.7 + Vite 6 + Pinia 2 + `@tauri-apps/api` 2 + `@tauri-apps/plugin-dialog` 2。**刻意不装 Element Plus / Tailwind**（当前生产包 gzip 后 JS 仅 ~43KB，保持轻量）。
-  - Rust：Tauri 2、`tauri-plugin-dialog` 2、`gix` **0.91.0**（默认 features，含并行与编码支持）、`serde` / `serde_json`。**尚未引入 `git2`、`notify`**（M2 计划引入）。
+  - Rust：Tauri 2、`tauri-plugin-dialog` 2、`gix` **0.91.0**（默认 features）、`notify` **6.1.1**、`serde` / `serde_json`；dev-dependencies 里 `tauri` 开启了 `test` feature 用于 mock IPC 测试（不进生产二进制）。**仍未引入 `git2`**（Diff 与预检走 `git` CLI 子进程，更轻且兼容用户 git 配置）。
 
 ---
 
@@ -58,28 +62,29 @@ npm run build
 # 10 万布局耗时 / 严格拓扑 / 追加 5 万老节点零位移验证（纯 Node，不需 Rust）
 npm run test:layout
 
+# M2 前插合并拓扑 / 虚拟节点 / 镜头补偿零位移 / laneHints / Diff hunk 解析（纯 Node）
+npm run test:m2
+
 # Rust 单元测试（先加 PATH）
 $env:Path = "$env:USERPROFILE\.cargo\bin;$env:Path"; cd src-tauri; cargo test --lib -- --nocapture
 ```
 
 **修改完成后的最低验收标准**：
 1. `npm run build` 通过（内含 `vue-tsc --noEmit`）。
-2. `npm run test:layout` 通过（当前实测：10 万布局约 180~200ms，拓扑违例 0，追加 5 万老节点位移 0）。
-3. 涉及 Rust 改动时：`cargo test` 通过（注意 cargo 同时只能跑一个，共用 `target` 目录锁，不要并发跑多个 cargo 命令）。
+2. `npm run test:layout` 与 `npm run test:m2` 通过（M2 验收实测：10 万布局约 175~192ms，拓扑违例 0，追加 5 万老节点位移 0；gzip 后 JS 约 53.9KB）。
+3. 涉及 Rust 改动时：`cargo test --lib` 通过（M2 有 6 项测试，含 mock IPC 与真实文件监听事件测试；cargo 同时只能跑一个，共用 `target` 目录锁，不要并发跑多个 cargo 命令）。
 
 ---
 
-## 四、当前进度（截至 2026-12-30）
+## 四、当前进度（截至 2026-12-31，M2 已完成，M3 待开工）
 
-- 本地 Git 提交历史（2 个 commit）：
-  - `ecb9707` feat: CommitOrbit M1 - three-layer canvas orbit graph renderer and gix topo paging
-  - `bfa54ea` chore: stabilize pagination tests and cross-platform bundle identifier
-- **M1 已完成并实测通过**：
-  - Tauri 2 + gix 0.91 本地仓库读取、分支/远程/tag/HEAD 枚举、`DateOrder` 严格拓扑遍历、offset 游标分页、单提交 tree diff 变更文件列表。
-  - 三层 Canvas 渲染器（视口固定尺寸底层 Canvas + 交互顶层 Canvas + 按 sha 固定槽位复用的 HTML 标签池）+ 缩放 LOD。
-  - 横向「星轨」(`orbit`) / 纵向「紧凑」(`compact`) 双方向切换、节点拖拽自由排布、Hover 邻接边高亮、双击聚焦。
-  - 单选看提交详情（右侧栏）、双选对比模式（1→2 序号环与对比弧）。
-  - 启动默认进入 **10 万节点压测模式**（带演示关系弧，点「+5 万增量」验证老节点不动）。输入路径（如 `E:\IDEA\codehub` 或 `E:\commitorbit`）或点「浏览…」可打开真实仓库，滚到最左自动翻页（首屏 400 条，续页 500 条）。
+- **Git 基线提醒**：M2 代码**尚未提交 commit**（当前 HEAD 为 `93bcfb4 docs: add AGENTS.md persistent context...`，工作区含 M2 全部改动与本文档更新）。AI 不要擅自 commit；**新对话开工 M3（涉及分支切换/Undo 等写操作）前，先询问用户是否要先把 M2 提交为一个干净基线 commit**，避免在脏工作区上测试分支切换/回退互相干扰。
+- **M1 已完成**：gix 拓扑遍历与 offset 分页、三层 Canvas + 标签池、双方向布局、拖拽排布、Hover 高亮、单/双选与关系弧管线。
+- **M2 已全部完成并实测通过（build / test:layout / test:m2 / cargo test 6 项 / exe:debug 打包全绿）**：
+  - **M2-A `.git` 实时监听自动生长**：`watcher.rs` 只监听当前打开的 `.git`（过滤 `objects`/`logs`/`hooks`/`*.lock`/`gc.log`），350ms 静默防抖 + 1.6s 上限合并，后台线程 `app.emit("repo-changed", { path, gitDir })`；`refresh_repository` 后台重建会话并返回 `added` 差集与 `historyRewritten`；前端 `performRefresh` 前插新提交并用 `laneHints` + 共享 `offsets` Map + `compensateShift` 保证旧节点屏幕坐标不动、拖拽不丢。顶栏可暂停/恢复监听、立即同步。
+  - **M2-B 行级 Diff 与双选对比**：`git_cli.rs` 提供 `get_commit_diff`、`compare_commits`（支持两点/三点 merge-base）、`get_worktree_diff`、`get_stash_diff`；`CommitDetail.files` 也补了真实 `additions`/`deletions`；原生 `DiffViewer.vue`（双行号、红绿行、hunk section、折叠预算、可加宽右栏），支持单提交、双选两点/三点、工作区 3 种 scope 与 Stash diff。
+  - **M2-C 工作区/Stash 虚拟节点**：工作区非空时合成 `UNCOMMITTED`（lane 0 青色虚线空心环，顶栏「未提交改动」按钮直达），枚举 `logs/refs/stash` 最近 50 条合成 `STASH-<oid12>`（lane 1~3 轮换琥珀虚线环，`parents` 指向各自 `baseSha`）；点击看对应 diff。
+  - **M2-D 合并冲突预检红绿弧**：`git merge-tree` 预检命令 `preview_merge`；`RelationLink` 新增 `status: 'clean'`（绿实线弧）、`kind: 'merge'`、`conflictFiles`、`detailHint`；支持 0 选区双分支下拉预检、双选「将②合入①/将①合入②」；图上徽章 hover 浮冲突文件列表、点击徽章 `focusPair` 定位中点，右上常驻 `PrecheckList.vue` 卡片可移除或展开完整列表。
 
 ---
 
@@ -90,28 +95,36 @@ E:\commitorbit\
 ├── index.html / vite.config.ts / tsconfig.json / package.json
 ├── scripts/
 │   ├── gen-icon.mjs           # 纯 Node zlib 生成图标（改图标跑 npm run icons，勿用 PowerShell Add-Type）
-│   └── bench-layout.mjs       # 10 万布局性能与不变量测试脚本
+│   ├── bench-layout.mjs       # 10 万布局性能与不变量测试脚本（npm run test:layout）
+│   └── test-m2.mjs            # M2 前插合并/泳道保持/镜头补偿/Diff 解析测试（npm run test:m2）
 ├── src-tauri/
 │   ├── Cargo.toml             # crate-type 含 staticlib/cdylib/rlib，lib 名 commitorbit_lib
 │   ├── tauri.conf.json        # devUrl http://localhost:5178，csp: null
 │   ├── capabilities/default.json # 当前权限：core:default、core:window:default、dialog:allow-open
 │   └── src/
 │       ├── main.rs            # 调 commitorbit_lib::run()
-│       ├── lib.rs             # Tauri Builder 注册 AppState、dialog 插件与 invoke_handler
-│       └── graph.rs           # 仓库会话缓存、refs 枚举、拓扑遍历、分页、tree diff、单元测试
+│       ├── lib.rs             # Tauri Builder 注册 AppState、dialog 插件与 11 个 IPC 命令
+│       ├── graph.rs           # 会话缓存、refs/stash 枚举、拓扑遍历、分页、refresh_repository、commit_detail
+│       ├── git_cli.rs         # git CLI 行级 diff、工作区扫描、merge-tree 预检与 Tauri 异步命令
+│       ├── watcher.rs         # notify .git 监听、防抖与 repo-changed 事件、stop_repository_watch
+│       └── ipc_tests.rs       # #[cfg(test)] Tauri mock runtime 的 IPC + 监听事件端到端测试
 └── src/
     ├── main.ts / App.vue / styles.css / env.d.ts
     ├── core/
-    │   ├── types.ts           # 与 Rust 对应的 TS 接口（camelCase）+ RelationLink
-    │   ├── layout.ts          # 纯函数泳道布局引擎（append-only 增量稳定）
+    │   ├── types.ts           # 与 Rust 对应的 TS 接口（camelCase）+ RelationLink / DiffResult 等
+    │   ├── layout.ts          # 泳道布局引擎（appendLayout 支持 virtual 节点与可选 laneHints）
+    │   ├── refresh.ts         # WORKTREE_SHA、虚拟提交合成、composeDisplayCommits、buildLaneHints 等纯函数
+    │   ├── diff.ts            # parseUnifiedHunks 纯函数解析 hunk / 双行号
     │   ├── viewport.ts        # 相机/屏幕世界坐标换算、可见候选区间、视口裁剪
     │   └── benchmark.ts       # 确定性 10 万模拟星轨数据生成器
     ├── render/
-    │   └── GraphRenderer.ts   # 三层 Canvas 渲染器（脱离 Vue 响应式循环）
-    ├── services/git.ts        # Tauri invoke 封装 + isTauriRuntime() 判断
-    ├── stores/graph.ts        # Pinia store（大数据用 shallowRef + markRaw）
+    │   └── GraphRenderer.ts   # 三层 Canvas 渲染器 + 徽章命中测试与 .orb-link-tip 浮层
+    ├── services/git.ts        # Tauri invoke + listen('repo-changed') 封装 + isTauriRuntime()
+    ├── stores/graph.ts        # Pinia store（shallowRef + markRaw，监听订阅、Diff 请求竞态序号保护）
     └── components/
-        └── CommitGraph.vue    # 画布挂载、指针事件（拖动阈值后捕获）、自动翻页触发、参数同步
+        ├── CommitGraph.vue    # 画布挂载、指针事件、自动翻页、消费 pendingShift 镜头补偿
+        ├── DiffViewer.vue     # 原生行级 Diff 组件（无 Element Plus、无行内评论）
+        └── PrecheckList.vue   # 合并预检结果卡片列表（emit locate）
 ```
 
 ### 5.1 Rust IPC 命令与数据契约（`src-tauri/src/graph.rs`）
@@ -120,17 +133,24 @@ E:\commitorbit\
 
 | 命令名 | 参数（JS 侧 camelCase） | 返回值 | 说明 |
 |---|---|---|---|
-| `open_repository` | `{ path: string }` | `Promise<[RepoInfo, GraphPage]>` | **Rust 元组序列化成 JSON 数组 `[info, page]`**，不是对象；首屏固定返回 400 条。会规范化路径（去 `\\?\` 前缀）并缓存会话 |
-| `get_graph_page` | `{ path, cursor: string \| null, limit: number \| null }` | `GraphPage` | `cursor` 就是 offset 字符串（如 `"400"`），下一页传 `nextCursor` |
-| `get_commit_detail` | `{ path, sha }` | `CommitDetail` | 用 `diff_tree_to_tree` 算第一父提交到当前提交的变更（上限 500 文件，目前 additions/deletions 暂为 0，仅有文件路径和 ADD/DELETE/MODIFY/RENAME/COPY） |
+| `open_repository` | `{ path }` | `Promise<[RepoInfo, GraphPage]>` | **Rust 元组序列化成数组 `[info, page]`**；首屏 400 条；规范化路径并缓存会话，同时自动启动该仓库 `.git` 监听 |
+| `get_graph_page` | `{ path, cursor, limit }` | `Promise<GraphPage>` | `cursor` 为 offset 字符串；前端翻页只调 `appendLayout` 追加真实新切片 |
+| `get_commit_detail` | `{ path, sha }` | `Promise<CommitDetail>` | 元信息 + 第一父 tree diff 文件列表 + 真实增删行数 |
+| `refresh_repository` | `{ path, loadedShas }` | `Promise<RefreshResult>` | 后台重算会话，返回 `{ info, added, headPage, totalCount, historyRewritten }`；`loadedShas` 只传**非虚拟**真实 SHA（上限取前 2 万个） |
+| `get_commit_diff` | `{ path, sha }` | `Promise<DiffResult>` | 单提交相对第一父（初始提交对空树）的行级 diff |
+| `compare_commits` | `{ path, base, head, threeDot }` | `Promise<DiffResult>` | `threeDot: true` 时先算 merge-base 再 diff 到 head，返回 `mergeBase` |
+| `get_worktree_overview` | `{ path }` | `Promise<WorktreeOverview>` | `git status --porcelain=v1 -z --untracked-files=normal`（不递归未跟踪大目录）：`{ hasChanges, staged, unstaged, untracked, untrackedPaths }` |
+| `get_worktree_diff` | `{ path, scope }` | `Promise<DiffResult>` | `scope: 'all' \| 'unstaged' \| 'staged'`（分别对应 diff HEAD、diff、diff --cached） |
+| `get_stash_diff` | `{ path, sha }` | `Promise<DiffResult>` | `sha` 传真实 stash commit OID（或 `stash@{0}`），对第一父 diff |
+| `preview_merge` | `{ path, target, source }` | `Promise<MergePreview>` | 把 source 合入 target 的内存演练（不取反！target=ours/合入目标）；返回 `{ clean, alreadyUpToDate, conflictCount, conflictFiles(前200), sourceSha, targetSha, mergeBase }` |
+| `stop_repository_watch` | `{}` | `Promise<void>` | 停止并清空当前 Rust 监听器（切回压测模式时调用） |
+| 事件 `repo-changed` | 负载 `{ path, gitDir }` | 前端 `listen` 订阅 | `core:default` 已含 `core:event:default`，无需改 `capabilities/default.json` |
 
-关键结构字段：
-- `RepoInfo`: `{ path, gitDir, headSha, headBranch, defaultBranch, refs: RefInfo[] }`
-- `RefInfo`: `{ name, fullName, sha, kind: 'branch'|'remote'|'tag'|'stash', isHead }`（目前 refs 枚举不含 stash，M2 可补）
-- `CompactCommit`: `{ sha, parents: string[], author, time /* unix 秒 */, subject }`
-- `GraphPage`: `{ commits: CompactCommit[], nextCursor: string | null, hasMore: boolean }`
-- `CommitDetail`: `{ sha, parents, author, email, time, message, files: FileChange[] }`
-- `RelationLink`（前端类型）：`{ sourceSha, targetSha, label, status: 'open' | 'reviewing' | 'conflict' }`，对应孔雀青/琥珀/珊瑚红三色关系弧。
+关键结构字段补充：
+- `RepoInfo` 新增 `stashes: StashInfo[]`（`{ index, selector: 'stash@{0}', virtualSha: 'STASH-xxxxxxxxxxxx', oid: 真实OID, baseSha, message, time }`）；`refs` 中也含 `kind: 'stash'`（`refs/stash` 真实 OID），但**不把 stash 内部提交加进 `tip_oids`**。
+- `CompactCommit` 新增可选 `virtual?: 'worktree' | 'stash'`（伪 sha：`UNCOMMITTED` 或 `STASH-...`，都不是 40 位 hex）和 `refs?: string[]`（标签池显示的额外文本，如 `stash@{0}`）。
+- `DiffResult`: `{ files: DiffFile[], totalFiles, additions, deletions, truncated, baseLabel, headLabel, mergeBase, untrackedFiles }`；`DiffFile` 含 `{ path, oldPath, changeType, additions, deletions, isBinary, patch, truncated }`（`patch` 从第一个 `@@` 开始，前端用 `parseUnifiedHunks` 解析）。
+- `RelationLink`: `{ sourceSha, targetSha, label, status: 'open'|'reviewing'|'conflict'|'clean', kind?: 'compare'|'merge'|'pr', conflictFiles?, detailHint? }`。
 
 新增 Tauri 命令时：在 `graph.rs`（或新模块）加 `#[tauri::command]` → 在 `src-tauri/src/lib.rs` 的 `invoke_handler!` 注册 → 在 `src/services/git.ts` 加前端封装 → 若涉及文件系统写入/新插件，同步检查 `capabilities/default.json` 权限。
 
@@ -139,7 +159,7 @@ E:\commitorbit\
 - 方向 `Orientation = 'orbit' | 'compact'`；`ORBIT_SPACING = { colGap: 156, laneGap: 62 }`，`COMPACT_SPACING = { rowGap: 36, laneGap: 22 }`。
 - 核心流程：
   1. `st = createLayoutState(refList, defBranch, orientation)`
-  2. `appendLayout(st, commitsSlice, refList, defBranch)` —— **只追加新切片**，传入已排过序的拓扑序 commits（子在前、父在后）。老节点位置严格不变。
+  2. `appendLayout(st, commitsSlice, refList, defBranch, hints?)` —— 翻页场景**只追加新真实切片**，老节点位置严格不变；`c.virtual` 节点走独立分支（lane 0 或 1..3 轮换、**不读写 `lanes` 状态机**）；可选第 5 参 `hints`（`Map<sha, {lane, colorIdx}>`）用于前插重建时保持旧节点泳道与颜色。
   3. `computeMainChain(st, commitMap, defBranch, refList)` —— 计算主线颜色归属。
   4. `applyOffsets(st, offsets)` —— 叠加用户手动拖拽的 `{dx, dy}` 偏移。
 - `GraphRenderer` 通过 `setLayout(layoutState, links, resetCam)`、`setInteraction(...)`、`requestRender()` 等驱动重绘；具体签名改动前直接读 `src/render/GraphRenderer.ts` 顶部 `RendererCallbacks` 与公开方法。
@@ -161,7 +181,7 @@ E:\commitorbit\
 
 - **配色**：中性石墨黑 + 孔雀青主题（对齐 CodeHub v2.3.0 视觉规范）：
   - 背景 `#0a0b0d`、面板 `#16171b`、边框 `#24252b`、文字 `#f2f3f5`、次要文字 `#9ca1ac`
-  - 主色孔雀青 `#2bb8a8` / 亮青 `#5eead4`；关系弧状态色：`open` 孔雀青、`reviewing` 琥珀 `#fbbf24`、`conflict` 珊瑚红 `#f85149`。
+  - 主色孔雀青 `#2bb8a8` / 亮青 `#5eead4`；关系弧状态色（与 `GraphRenderer.ts` 的 `REL_COLORS` 一致）：`open` 孔雀青 `#2bb8a8`、`reviewing` 琥珀 `#fbbf24`、`conflict` 珊瑚红 `#f87171`、`clean` 翠绿 `#34d399`。
 - **风格铁律**：Linear / Vercel 式克制专业线框风。**严禁加回星空背景、星云、流星、流光、霓虹发光、闪烁动画**（用户在 CodeHub 曾明确否决并回退宇宙主题扩展）。「星轨 / CommitOrbit」只是品牌命名与几何弧线意象，画面上不要画星空贴图。
 - **交互直觉**：看着能点的元素必须真的能点；按钮/拖拽有明确 hover 反馈；自由拖拽阈值建议保持 4px 以上再捕获指针（避免吞 click）。
 - **包体积意识**：为保持轻量快速，优先手写简洁的原生 HTML/CSS 组件或按需小工具；不要默认引入 Element Plus 全家桶（这也是移植 CodeHub `DiffViewer.vue` 时不能直接整文件照搬的原因，见下）。
@@ -178,7 +198,7 @@ E:\commitorbit\
    - tag 指向附注标签对象时需 `r.peel_to_commit()` 解引用到提交；普通分支用 `r.peel_to_id()`；跳过 `refs/.../HEAD` 符号引用避免重复。
    - 遍历：`repo.rev_walk(tip_oids).sorting(gix::revision::walk::Sorting::DateOrder).all()?`；迭代项是 `Result<Info>`，**不要静默吞掉 `Err`**（要用 `?` 抛出）。
    - 提交字段：`commit.time()?.seconds`、`commit.author()?.name.to_str_lossy()`（需 `use gix::bstr::ByteSlice;`）、`commit.message_raw()?`（自行取 `.lines().next()` 做标题）。
-   - 树差异：`repo.diff_tree_to_tree(parent_tree.as_ref(), Some(&tree), None)` 返回 `Result<Vec<ChangeDetached>>`，变体为 `Addition / Deletion / Modification / Rewrite`（`entry_mode.is_tree()` 过滤目录项，`ch.location()` 取路径）。**当前未计算行级增删行数与 patch 文本**（`FileChange.additions/deletions` 暂为 0），M2 做 Diff 查看器时需补 `gix` blob diff（或用 `git diff` 子进程兜底拿标准 unified diff 文本，最省事且天然支持用户 git 配置）。
+   - 树差异：`repo.diff_tree_to_tree(parent_tree.as_ref(), Some(&tree), None)` 返回 `Result<Vec<ChangeDetached>>`，变体为 `Addition / Deletion / Modification / Rewrite`（`entry_mode.is_tree()` 过滤目录项，`ch.location()` 取路径）。注：仅用于轻量 `CommitDetail` 文件列表骨架；真实行级增删行数与 patch 自 M2 起已由 `git_cli.rs` 走 `git diff` CLI 计算（`FileChange` 的增删数也已补齐），不要再引入 `gix` blob diff 重做一遍。
 3. **`open_repository` 返回值是数组**：Rust 返回 `Result<(RepoInfo, GraphPage), String>`，经 IPC 序列化为 `[info, page]`。前端 `openLocalRepository` 已做兼容，新写调用别当对象解构。
 4. **`tauri.conf.json` 的 `identifier` 不要以 `.app` 结尾**（如 `com.commitorbit.app` 会触发 macOS bundle 扩展名冲突警告，已改为 `com.commitorbit.desktop`）。
 5. **测试仓库提交数假设**：`E:\IDEA\codehub` 本地仓库目前只有 **14 个提交**（不是几百个），`E:\commitorbit` 也只有几个提交。写分页测试断言不要硬编码 `commits.len() == 120` 之类大于实际总量的值（`graph.rs` 测试里已按动态 `page_size` 处理）。
@@ -189,51 +209,108 @@ E:\commitorbit\
    - `git commit -m "中文..."` 在部分终端编码下会乱码，提交信息统一用简洁英文（本项目现有 commit 均为英文）。
    - 沙箱会拦截 PowerShell `Add-Type` 动态编译 C#（之前生成图标被拦过），生成图片用 `scripts/gen-icon.mjs`（纯 Node）。
 8. **cargo 构建串行**：不要同时开两个后台任务跑 `cargo check` / `cargo test` / `npm run exe:debug`，会因 `target` 目录文件锁互相等待。首次全量依赖编译已完成，后续增量构建 `cargo test` 约几十秒、`exe:debug` 约 30 秒。
+9. **M2 新增坑点（已实测验证）**：
+   - `git diff --numstat --name-status -z` 同时传两个 flag 时**后者覆盖前者**（只剩 name-status 输出），需要两类信息就分两次子进程取，或直接从 unified patch chunk 统计 `+`/`-` 行数（`git_cli.rs` 用后者保证总数一致）。`git diff` 内部固定 flag（如 `--cached`）不能和用户 rev 参数混在一起做「禁止 `-` 开头」校验（防 git 参数注入），代码里用 `extra_flags` 单独传。
+   - `git merge-tree --write-tree --no-messages --name-only -z <target> <source>`：stdout 首段是树 OID + `\0`，后续是冲突文件路径（`name-only` 模式下直接 `\0` 分隔，不是 `\n`），退出码 0=clean、1=conflict、其它=错误（遇 `unrelated histories` 可加 `--allow-unrelated-histories` 重试一次）。务必加 `CREATE_NO_WINDOW = 0x0800_0000`（需自己定义常量）和 `creation_flags`。
+   - Tauri `#[tauri::command]` 若带 `app: AppHandle`（默认 `Wry`），在 `tauri::test` mock runtime 下无法编译；写成泛型 `<R: tauri::Runtime>(app: AppHandle<R>, ...)` 即可同时用于生产与 mock 测试（`watcher::ensure_watching` 同理泛型化）。
+   - Tauri 异步命令取 `State` 或 `Mutex` 锁时，**不要跨 `.await` 持有锁**；重活放进 `spawn_blocking` 闭包内拿 `Arc` 进去执行。
+   - **HEAD 新提交是旧提交的后代（子节点）**：拓扑序要求子在前，所以实时新增的 commit 和 `UNCOMMITTED` 必须排在 `rawCommits` **前面（index 0 侧）**，不能用 `appendLayout` 追加到尾部（否则父下标 < 子下标）。前插重建时必须同时：① 传 `hints` 保持旧节点泳道；② `GraphRenderer.setOffsets(store.offsets)` 共享拖拽偏移 Map；③ 通过 `pendingShift` → `renderer.compensateShift(dx, dy)` 把相机按锚点新差值平移，保证 `bx = -i*colGap` 线性裁剪公式不破且旧节点**屏幕像素位置不变**。翻页 `loadMoreLocal` 仍走尾部 `appendLayout`。
+   - Stash 虚拟 sha 不要只用 `STASH-0` 这种序号（`stash pop` 后序号会指向另一份 stash 导致标签槽位复用错位），用 `STASH-<真实OID前12位>` 内容寻址。
+10. **M3 写操作子进程避坑要点（新对话实现写命令前必读）**：
+    - **必须防子进程交互挂死**：统一设 `stdin(Stdio::null())`、`env("GIT_TERMINAL_PROMPT", "0")`（禁止终端弹账号密码输入）、`env("GIT_EDITOR", "true")`（防 tag/commit 弹编辑器或记事本卡死）；Windows 必须带 `CREATE_NO_WINDOW = 0x0800_0000`；放 `tauri::async_runtime::spawn_blocking` 中执行，最好加超时（如 20~30s 未完成则 `child.kill()`）。
+    - **不要擅自加 `--no-verify` 跳过用户 hooks**：若 pre-commit / pre-checkout hook 失败，读取 stderr 用可读中文提示展示原文，让用户知情。若遇到 GPG 签名 pinentry 弹窗风险，可在报错后提示而非静默改用户全局 git config。
+    - **防参数注入**：所有分支名/tag 名/sha 先校验；rev 类参数禁止 `-` 开头（复用/扩展 `git_cli.rs` 的 `validate_rev`）；分支名合法性先跑 `git check-ref-format --branch <name>`（注意该命令本身也要防名字以 `-` 开头，先自行拦截 `-` 前缀）；文件路径参数一律放在 `--` 之后。
+    - **`.git/index.lock` 竞争**：本工具写操作与外部终端 git 并发时会撞锁，捕获 `Unable to create ... index.lock: File exists` 时返回友好提示「另一个 Git 进程正在操作该仓库，请稍后重试」，**不要自动删 `.lock` 文件**（可能删坏正在运行的 git 进程状态）。
+    - **写后刷新**：写命令成功后前端可直接主动调一次 `refresh_repository`（不必干等 350ms 防抖的 `repo-changed`），也可由后端写命令成功后主动 `app.emit("repo-changed", ...)`；切回压测模式或未打开仓库时禁止执行写命令（后端必须校验会话存在）。
 
 ---
 
-## 九、CodeHub 可复用资产索引（只读参考 / 移植来源）
+## 九、CodeHub 参考边界与可复用资产索引（只读，绝不改 CodeHub）
 
-当实现 M2 的 Diff 查看器、双选对比、PR 连线、冲突预检时，优先参考以下现成实现（位于 `E:\IDEA\codehub`）：
+> **重要边界**：CodeHub 仅作为**前端交互思路与 Git 算法语义的只读参考**。CommitOrbit **不会连接 CodeHub 后端 API / 数据库**，代码运行与 CodeHub 服务是否启动完全无关。
 
-| 参考内容 | 文件绝对路径 | 复用建议 |
+| 参考内容 | 文件绝对路径 | 当前状态与复用建议 |
 |---|---|---|
-| 星图工作台交互（单选/双选状态机、PR 连线 `prLinks`、双选对比、双向 PR 预填） | `E:\IDEA\codehub\frontend\src\views\repo\GraphWorkbench.vue` | 交互逻辑参考，样式与 UI 用 CommitOrbit 自己的原生组件重写 |
-| 横向泳道 + 节点拖拽 + 贝塞尔连线初版 | `E:\IDEA\codehub\frontend\src\components\CommitGraph.vue` | 布局思路已吸收进 `src/core/layout.ts`，勿直接搬它的全量 SVG+div 渲染方式 |
-| Diff 逐行渲染组件 | `E:\IDEA\codehub\frontend\src\components\DiffViewer.vue` | **注意它依赖 Element Plus（`el-tag`/`el-dialog` 等）** 且 props 是 `{ diff, comments, canComment, commitSha }`。移植时去掉 Element Plus 依赖改为原生标签/弹层，props 收敛为 `{ diff }`，行内评论功能本地工具不需要 |
-| 三点 merge-base 对比与 in-core 三方合并冲突预检 | `E:\IDEA\codehub\backend\src\main\java\com\codehub\service\GitDiffService.java`（`previewMerge` 在约 105 行，`planMerge` 在约 127 行，内部用 JGit `ResolveMerger`） | 参考算法语义（merge-base、clean merge 判据、冲突文件列表收集），在 Rust 侧实现等价物 |
+| 星图工作台交互（单选/双选状态机、PR 连线 `prLinks`、双选对比） | `E:\IDEA\codehub\frontend\src\views\repo\GraphWorkbench.vue` | 交互思路参考；CommitOrbit 的单/双选与关系弧已独立实现，后续仅作交互细节对照 |
+| 横向泳道 + 节点拖拽初版 | `E:\IDEA\codehub\frontend\src\components\CommitGraph.vue` | 已吸收进 `src/core/layout.ts`（纯函数增量泳道 + Canvas），**勿搬回 SVG+div 全量渲染** |
+| Diff 逐行渲染组件 | `E:\IDEA\codehub\frontend\src\components\DiffViewer.vue` | M2 已完成去 Element Plus 的原生移植（`src/components/DiffViewer.vue`），后续增强直接在自家组件上改 |
+| merge-base 对比与合并冲突预检语义 | `E:\IDEA\codehub\backend\src\main\java\com\codehub\service\GitDiffService.java` | M2 已用 `git merge-tree` 实现等价预检（`preview_merge`），后续 M3-C/M4 在此基础上扩展 |
 
-### Rust 侧 M2 技术选型提示
-- **`.git` 监听**：引入 `notify` crate（推荐 `notify = "6"` 或最新稳定版，查 `rsproxy.cn` 索引确认版本），只 watch `repo.path()`（即 `.git` 目录），过滤 `.git/objects` 高频写入噪音（或在防抖窗口内合并处理），用 `app.emit("repo-changed", payload)` 推给前端；前端收到事件后调用「增量刷新会话」命令更新 refs + 重新遍历拓扑差集。
-- **三方合并冲突预检（不落盘、不改 index）**：
-  - 方案 A（推荐先评估）：纯 `gix` 生态（`gix-merge` crate，0.91 对应的版本可在本地 cargo registry 源码查 `gix` 的 `Cargo.toml` 依赖确认），在内存里做 tree merge，返回冲突文件列表。
-  - 方案 B（务实兜底）：在内存/临时目录用 libgit2（`git2` crate，但会引入 C 编译依赖，Windows 编译时间增加）或调 `git merge-tree` CLI（`git merge-tree --write-tree --no-messages <branch1> <branch2>`，现代 git 支持，退出码非 0 即有冲突，解析输出拿冲突文件名，**零 C 依赖、最快落地**，推荐优先用 `git merge-tree` 做预检 MVP，后续再下沉到 `gix-merge` 去外部 git 依赖）。注意在 Rust 代码里捕获 `Command` 的 `CREATE_NO_WINDOW`（Windows 下 `std::os::windows::process::CommandExt`）避免每次弹黑框。
+### 已敲定的 Rust 侧技术选型（不要重复评估或推翻重来）
+- 只读拓扑遍历/引用枚举：`gix 0.91`（已落地于 `graph.rs`）。
+- `.git` 监听：`notify 6.1.1`（已落地于 `watcher.rs`）。
+- 行级 Diff、工作区 status、merge-tree 预检、以及 **M3 的写操作（branch/tag/switch/update-ref）**：统一走 **`git` CLI 子进程**（复用 `src-tauri/src/git_cli.rs` 的隐藏窗口、输出上限、`spawn_blocking` 模式），兼容用户本机 git 配置与 hooks、行为与命令行完全一致。**刻意不引入 `git2`（libgit2 C 依赖）或 `gix-merge`**。
 
 ---
 
-## 十、下一步路线图（M2 → M4，建议按序推进）
+## 十、下一步路线图（纯本地 M3 → M4；新对话从这里接活）
 
-用户当前大概率要在新对话里直接开始 **M2**。建议优先顺序：
+M1 与 M2（A 实时生长 / B 行级 Diff 与两点三点对比 / C 工作区与 Stash 入图 / D 合并冲突红绿弧预检）**均已完成并通过全量验收**。
 
-1. **M2-A：`.git` 实时监听 + 增量刷新（体验最直观）**
-   - 引入 `notify` 监听当前打开的仓库 `.git` 目录，防抖 ~300ms。
-   - Rust 增加 `refresh_repository` 或内部会话失效重建机制（注意：重建 `RepoSession` 后，前端若全量重排会破坏用户拖拽的 offsets；优先做「保留已加载提交坐标，追加新出现提交」的增量合并逻辑）。
-   - Tauri 事件 `repo-changed` 推送，前端 store 订阅并在卸载时 `unlisten`。
-2. **M2-B：完整行级 Diff 查看器**
-   - 后端补 `get_commit_diff` / `compare_commits`（支持单提交和双选两提交对比；双选对比可先直接两点 tree diff，也可像 CodeHub 一样提供 merge-base 三点对比选项）。
-   - 返回结构化文件 + hunks/lines（或 unified diff 文本前端解析）。移植 CodeHub `DiffViewer.vue` 的行号渲染思路但去 Element Plus、去行级评论，保持原生轻量，替换/丰富右侧详情栏的文件列表。
-   - 顺带补真实 `additions` / `deletions` 统计。
-3. **M2-C：未提交工作区与 Stash 虚拟节点入图**
-   - 扫描工作区与 index 差异（排除未跟踪的大目录噪音），非空时在 HEAD 旁（时间轴未来方向 +1 列）合成一个虚线圆环节点（固定伪 sha 如 `UNCOMMITTED`，注意别和真实 40 位 hex sha 冲突，类型上加 `virtual?: 'worktree' | 'stash'` 字段），点击右侧显示未暂存/已暂存 diff。
-   - 枚举 `refs/stash` 及 reflog 或 `refs/stash` 祖先链，生成 stash 节点挂点（`RefInfo.kind` 已预留 `'stash'`）。
-4. **M2-D：冲突预检红绿关系弧**
-   - 在图上选中两个分支头（或 hover 分支关系时）调预检命令，clean 显示绿/青色弧，冲突显示红色弧并在徽章标「N 个冲突文件」，hover 徽章浮出冲突文件名列表。
-5. **M3 / M4（远期，未获用户明确要求前不提前做）**
-   - M3：全局 Undo 快照、分支/标签创建与检出（写操作注意 hooks、锁冲突、错误可读提示）。
-   - M4：连接 CodeHub 云端 REST API 拉真实 PR 数据叠加评审弧（注意 CodeHub 接口返回格式是 `Result` 包装、成功码 `code === 0`、JWT 鉴权）；接入本机 Ollama（`http://127.0.0.1:11434`）做分叉/冲突解释。
+### 0. 新对话开工 M3 前的准备动作
+1. 先读第八节坑点（尤其第 10 条写操作子进程要点）与第五节 IPC 契约。
+2. 检查 `git -C E:\commitorbit status`：M2 改动默认还在工作区未 commit。**先问用户是否先把 M2 commit 成基线**（用户同意再 commit，提交信息用简洁英文；用户想直接继续也行，但测试写操作时必须在 `std::env::temp_dir()` 下自建临时 Git 仓库单测，**严禁在 `E:\commitorbit` 或 `E:\IDEA\codehub` 真实仓库上直接跑测试性的 checkout/branch/reset 命令**）。
+
+### 1. M3：本地 Git 写操作闭环与安全网（建议按 M3-A → M3-B → M3-C 推进，可与用户确认后调整）
+用户核心诉求是本地轻量 Git 工作台，因此写操作必须**安全、可解释、出错可读**，不能变成「一键把仓库搞乱」的按钮。
+
+#### M3-A：本地分支 / 标签创建与分支检出
+- **后端（建议放 `src-tauri/src/ops.rs` 或并入 `git_cli.rs`）**：
+  - 新 IPC 命令（全部 `async` + `spawn_blocking`，遵守第八节坑点 10）：
+    - `create_branch(path, name, startPoint?, checkout: bool)`：先 `git check-ref-format --branch <name>` 校验；`checkout=true` 用 `git switch -c <name> [<startPoint>]`，否则 `git branch <name> [<startPoint>]`。`startPoint` 缺省为 HEAD。
+    - `switch_branch(path, name, detach: bool)`：分支用 `git switch <name>`；tag/commit 检出用 `git switch --detach <sha>`（界面明确提示「游离 HEAD（只看代码，切回分支即可）」，必要时给用户一句中文解释）。
+    - `create_tag(path, name, targetSha, message?)`：轻量标签 `git tag <name> <sha>`；若支持附注标签则 `git tag -a <name> <sha> -m <message>`（设 `GIT_EDITOR=true`）。
+  - **未提交改动保护**：`git switch` 默认在会覆盖本地修改时失败（安全行为），解析 stderr（如 `Your local changes to the following files would be overwritten by checkout`）返回结构化错误 `{ code: 'WORKTREE_DIRTY_CONFLICT', files: [...], message: '...' }`（Tauri 命令签名写成 `Result<T, OpsError>` 且 `OpsError` 派生 `serde::Serialize`，前端 `catch` 到的就是该对象；其余普通错误可用 `code: 'GIT_ERROR'` 包装，避免 String/Object 两套错误混用），UI 提示「切换会覆盖以下文件的未提交修改，请先提交或 stash」，**绝不提供无二次确认的 `-f` 强切**。
+  - 返回最新 `RepoInfo`（或触发刷新）供前端更新 refs 标签与 HEAD 标记。
+- **前端入口（保持石墨黑 + 孔雀青克制线框风）**：
+  - 顶栏「分支」下拉/按钮弹原生小面板：列出本地分支（点击 `switch_branch`）、「+ 新建分支」（输入名字 + 起点默认 HEAD/选中提交 + 勾选「创建后立即切换」）、「+ 新建标签」（基于当前选中提交 sha）。
+  - 右键菜单可后做，优先把顶栏面板与详情栏按钮做扎实；所有异步操作防重复点击（loading 态），失败用非阻塞 toast/内联错误条展示后端返回的可读原因。
+  - 写成功后主动调 `refresh_repository`（不等防抖），让用户立刻看到 HEAD/分支标签移动或新提交出现。
+- **测试**：在 `ipc_tests.rs` 或新测试模块里用 `std::env::temp_dir()` 临时仓库验证：创建分支、切换分支、脏工作区冲突拒绝切换（不被覆盖）、非法名字（`-foo`、`a b`）拒绝且不执行命令、tag 出现在 `refs` 中、写后 `preview` 无回归。
+
+#### M3-B：全局 Undo 快照（撤销本工具发起的写操作）
+- **范围界定（重要，别过度承诺）**：M3 阶段只 Undo **CommitOrbit 自己发起的写操作**（如 M3-A 的 switch / create+checkout，以及后续 M3 若加的 reset/rebase 类操作），不承诺撤销外部终端操作。栈存内存（如 `AppState` 里 `Mutex<VecDeque<UndoEntry>>`，上限 50 条，重启清空；UI 文案写清楚「本次会话内可撤销」）。
+- **数据结构建议**：
+  `UndoEntry { id: u64, label: String, kind: 'switch' | 'ref-update' | ..., prevHeadRef: Option<String>, prevHeadOid: Option<String>, changes: Vec<RefSnapshot{ refFullName, oldOid, newOid }>, createdAt: i64 }`
+- **安全回退原则（务必遵守）**：
+  - 检出类（`switch`）回退 = 切回 `prevHeadRef`（若之前是游离 HEAD 则 `switch --detach <prevHeadOid>`）。切回前同样走工作区安全检查，若会丢改动则**拒绝 Undo 并说明原因**，绝不 `git reset --hard`。
+  - 引用移动类（`ref-update`）回退用 **`git update-ref <ref> <oldOid> <newOid>`（第三个参数是 CAS 期望值）**：只有当前 ref 仍等于当时操作后的 `newOid` 才允许回退；若外部终端又往前提交了新 commit，CAS 失败，提示「分支在你操作后又有新提交，直接回退会丢失新提交，已取消」。新分支 Undo（old 不存在）用 `git update-ref -d <ref> <expectedNewOid>`。
+- **IPC**：`list_undo_stack(path)` → `UndoEntry[]`（顶栏「撤销 ↩」按钮及 tooltip 显示将撤销什么）；`undo_last(path)` → 执行栈顶回退并返回新 `RepoInfo`/刷新结果。后端无操作可撤时返回友好错误。
+- **测试**：临时仓库模拟 创建分支+切换 → 外部又新增提交 → Undo 分支移动被 CAS 拒绝；正常 switch A→B → Undo 回到 A；脏工作区冲突时 Undo 拒绝且文件内容不变。
+
+#### M3-C：冲突前路径高亮（定位「谁的哪几个提交引入了冲突」）
+- **交互场景**：用户右栏已有 M2-D 的预检卡片（`MergePreview.conflictFiles`）。当 `conflictCount > 0` 时，卡片上多出「高亮冲突来源提交」按钮。
+- **后端**：新命令 `find_conflict_commits(path, target, source, files)`（`files` 上限取前 200 个）：
+  - 先算 `mergeBase = git merge-base target source`。
+  - 两侧分别查改过这些冲突文件的提交：`git rev-list <mergeBase>..<sourceSha> -- <files...>` 和 `<mergeBase>..<targetSha>`（文件参数都在 `--` 后；建议加 `-n 5000` 上限保护），返回 `{ mergeBase, sourceShas, targetShas }`（纯 sha 列表，开销小）。
+- **前端与渲染**：
+  - 在 store 用 `shallowRef<Set<string>>` 或渲染器内部字段保存高亮集合（分 `sourceSet` / `targetSet`，方便来源分支用珊瑚红描边加亮、目标分支用琥珀或孔雀青描边；或统一亮青/珊瑚红高亮并配一个「清除高亮」按钮），**不要把大 Set 放进深响应式模板循环**。
+  - 在 `GraphRenderer` 增加轻量 `setHighlightSets(sourceSet, targetSet)` 接口，在 `topCanvas` 层对命中节点画加粗外环/加亮边，或对非命中节点适当降低 alpha（注意 LOD 与性能：10 万节点时用 O(可见数) 遍历 `visBuf`，不遍历全图）。移除/切换预检卡片时清除对应高亮。
+  - 若冲突提交在未加载的后续分页中，提示「已在当前加载的提交中高亮 X/Y 个，向左滚动加载更多后自动生效」（后续加载时若集合非空自动保持）。
+
+### 2. M4：本地分叉与冲突行级归因（纯算法，取代原云端/Ollama 方案）
+> 前置：建议在 M3 完成后进行。全程不联网、不调任何 LLM/Ollama、不连 CodeHub API。
+
+- **M4-A 分叉归因视图（为什么这两个分支岔开了）**
+  - 输入：双选两个提交/分支头（或选预检对），后端调 `git merge-base <A> <B>` + `git rev-list --count <mergeBase>..<A>` / `<B>`（或一次性拿 `A`/`B` 自 merge-base 以来的独有提交 sha 列表，注意上限保护）返回 `{ mergeBaseSha, aheadShas, behindShas, aheadCount, behindCount }`。
+  - 展示：右栏归因卡显示「共同祖先 `<shortSha>`（点击聚焦）｜分支 A 独有 N 个提交 ｜分支 B 独有 M 个提交」，点列表项跳到对应提交 Diff；图上高亮 merge-base 节点与两条分叉链路上的节点，非相关节点降低透明度（复用 M3-C 的高亮通道或扩展为带模式的高亮状态）。
+
+- **M4-B 冲突行级归因（到底哪几行撞车了）**
+  - 输入：一次 `MergePreview`（含 `mergeBase`、`sourceSha`、`targetSha`、`conflictFiles`）和冲突文件路径（支持点单个冲突文件查看详情，避免一次拉全仓库所有 diff）。
+  - 后端（或后端给 base/两侧 rev，前端算）：取 `git diff <mergeBase> <targetSha> -- <file>` 与 `git diff <mergeBase> <sourceSha> -- <file>` 两个 patch，用 `src/core/diff.ts` 的 `parseUnifiedHunks` 解析。
+  - **区间重叠算法（写成纯函数 + `scripts` Node 测试）**：对同一文件的两侧 hunk，比较「各自相对 merge-base 修改/删除了原文件的哪些行区间」；若两侧修改区间重叠或紧邻（例如 `oldStart..oldEnd` 相交，或删除区与修改区交叉），标记为「冲突重叠行区间」；同时用上下文行近似对齐出 merge 后的行位置。
+  - 展示：归因面板用并排两栏（左「目标分支改了什么」/ 右「源分支改了什么」）直接渲染 `DiffViewer` 的 hunk 行组件（复用组件拆出的行渲染或给 `DiffViewer` 加紧凑模式 props），高亮重叠行区间，并附一句**模板化中文说明**（如：「两侧都修改了原文件第 42–58 行：目标分支改了 +12/-8 行，源分支改了 +5/-3 行」）。这种结论 100% 来自 git 数据、零幻觉、可测试，比大模型更适合本地工具。
+
+### 3. 非阻塞可优化项（按需顺手做，不硬塞里程碑）
+- 工作区源码编辑本身不改 `.git`，未提交虚拟节点的实时出现依赖 `.git/index` 变化（如 `git add` / `git status`）或用户点「立即同步」；刻意不监听整个源码目录以守住性能底线 #4。
+- 超大仓库（10 万提交级）每次 `.git` 刷新会全量重走 `open_and_load` 骨架（在 `spawn_blocking` 中，百毫秒级）；若实测偏大，可改为只 `rev_walk` 新 tip 差集。
 
 ---
 
 ## 十一、新对话建议开场白（用户可直接复制发给新对话）
 
-> 工作区请定位到独立项目 `E:\commitorbit`（CommitOrbit 星轨，不是 CodeHub）。请先阅读 `E:\commitorbit\AGENTS.md` 和 `README.md` 了解 M1 现状、四条性能底线和环境坑点（跑 cargo 前先加 `%USERPROFILE%\.cargo\bin` 到 PATH）。然后继续实现 M2，先和我确认从哪一项开始（建议顺序：`.git` 实时监听自动生长图谱 → 完整行级 Diff 查看器与双选对比 → 未提交工作区/Stash 虚拟节点入图 → 三方合并冲突预检红绿弧）。不要修改 `E:\IDEA\codehub` 的代码，不要引入 Element Plus 或星空装饰。
+> 工作区请定位到独立项目 `E:\commitorbit`（CommitOrbit 星轨，不是 CodeHub）。请先阅读 `E:\commitorbit\AGENTS.md` 和 `README.md` 了解 M1/M2 现状、四条性能底线和环境坑点（跑 cargo 前先加 `%USERPROFILE%\.cargo\bin` 到 PATH，cargo 串行执行）。
+>
+> M1、M2 已全部完成并验收通过，接下来按 `AGENTS.md` 第十节做 **M3（本地 Git 写操作闭环与安全网）**，建议顺序：M3-A 本地分支/标签创建与检出（含脏工作区覆盖保护）→ M3-B 全局 Undo 安全快照（update-ref CAS 回退）→ M3-C 冲突前路径高亮。开始前请先和我确认：① 当前工作区未提交的 M2 改动是否先 commit 成基线；② M3 内部顺序是否按此推进。
+>
+> 注意：项目坚持纯本地轻量定位，原 M4 的「连接 CodeHub 云端」和「接入 Ollama 大模型」已废弃，后续 M4 只做本地确定性算法（分叉归因 + 冲突行区间重叠归因）。不要修改 `E:\IDEA\codehub` 的代码，不要引入 Element Plus、`git2` 或星空装饰。

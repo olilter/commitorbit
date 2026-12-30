@@ -5,6 +5,7 @@ import type { RelationLink } from '../core/types'
 export interface RendererCallbacks {
   onNodeClick?: (sha: string, additive: boolean) => void
   onHoverChange?: (sha: string | null) => void
+  onBadgeClick?: (link: RelationLink) => void
   onCameraChange?: (cam: Camera) => void
   onStats?: (stats: RenderStats) => void
   onOffsetsChange?: () => void
@@ -33,7 +34,16 @@ const MAX_LABEL_SLOTS = 260
 const REL_COLORS: Record<RelationLink['status'], string> = {
   open: '#2bb8a8',
   reviewing: '#fbbf24',
-  conflict: '#f87171'
+  conflict: '#f87171',
+  clean: '#34d399'
+}
+
+interface BadgeHitBox {
+  x: number
+  y: number
+  w: number
+  h: number
+  link: RelationLink
 }
 
 /**
@@ -47,6 +57,10 @@ export class GraphRenderer {
   private baseCanvas: HTMLCanvasElement
   private topCanvas: HTMLCanvasElement
   private labelLayer: HTMLDivElement
+  private tooltipEl: HTMLDivElement
+  private badgeRects: BadgeHitBox[] = []
+  private hoverLink: RelationLink | null = null
+  private tipLink: RelationLink | null = null
   private bctx: CanvasRenderingContext2D
   private tctx: CanvasRenderingContext2D
   private labelPool: LabelSlot[] = []
@@ -113,6 +127,9 @@ export class GraphRenderer {
       c.style.height = '100%'
     }
     this.topCanvas.style.pointerEvents = 'none'
+    this.tooltipEl = document.createElement('div')
+    this.tooltipEl.className = 'orb-link-tip'
+    this.tooltipEl.style.display = 'none'
     this.labelLayer.style.position = 'absolute'
     this.labelLayer.style.inset = '0'
     this.labelLayer.style.pointerEvents = 'none'
@@ -121,6 +138,7 @@ export class GraphRenderer {
     this.stage.appendChild(this.baseCanvas)
     this.stage.appendChild(this.labelLayer)
     this.stage.appendChild(this.topCanvas)
+    this.stage.appendChild(this.tooltipEl)
     this.bctx = this.baseCanvas.getContext('2d', { alpha: false })!
     this.tctx = this.topCanvas.getContext('2d')!
 
@@ -165,6 +183,7 @@ export class GraphRenderer {
     this.stage.removeEventListener('pointerleave', this.onPointerLeave)
     this.stage.removeEventListener('wheel', this.onWheel)
     this.stage.removeEventListener('dblclick', this.onDblClick)
+    this.tooltipEl.remove()
   }
 
   private resize() {
@@ -198,6 +217,37 @@ export class GraphRenderer {
     if (this.hoverSha === sha) return
     this.hoverSha = sha
     this.requestDraw(false, true)
+  }
+
+  /** 与 store 共享同一个拖拽偏移 Map，重建布局后用户拖拽不丢失 */
+  setOffsets(offsets: Map<string, { dx: number; dy: number }>) {
+    this.offsets = offsets
+  }
+
+  /** 前插新节点后补偿相机平移，使旧节点在屏幕上的像素位置完全不变 */
+  compensateShift(dxWorld: number, dyWorld: number) {
+    if (dxWorld === 0 && dyWorld === 0) return
+    this.cam.x += dxWorld
+    this.cam.y += dyWorld
+    this.hideBadgeTooltip()
+    this.cb.onCameraChange?.(this.cam)
+    this.requestDraw(true, true)
+  }
+
+  focusPair(shaA: string, shaB: string) {
+    if (!this.layout) return
+    const ia = this.layout.bySha.get(shaA)
+    const ib = this.layout.bySha.get(shaB)
+    const na = ia !== undefined ? this.layout.nodes[ia] : undefined
+    const nb = ib !== undefined ? this.layout.nodes[ib] : undefined
+    if (na && nb) {
+      this.cam.x = (na.x + nb.x) / 2
+      this.cam.y = (na.y + nb.y) / 2 - 30
+      this.cam.scale = Math.max(this.cam.scale, 0.8)
+      this.cb.onCameraChange?.(this.cam)
+      this.requestDraw(true, true)
+    } else if (na) this.focusSha(shaA, 1)
+    else if (nb) this.focusSha(shaB, 1)
   }
 
   clearOffsets() {
@@ -388,6 +438,7 @@ export class GraphRenderer {
       ctx.beginPath()
       for (let k = 0; k < visCount; k++) {
         const n = st.nodes[this.visBuf[k]]
+        if (n.virtual) continue
         const colorIdx = n.isMain ? 0 : n.colorIdx
         if (colorIdx !== ci) continue
         const sx = w2sX(n.x), sy = w2sY(n.y)
@@ -399,11 +450,30 @@ export class GraphRenderer {
       ctx.fill()
     }
 
+    // 虚拟节点：空心虚线圆环（工作区青 / Stash 琥珀）
+    for (let k = 0; k < visCount; k++) {
+      const n = st.nodes[this.visBuf[k]]
+      if (!n.virtual) continue
+      const sx = w2sX(n.x), sy = w2sY(n.y)
+      const col = n.virtual === 'worktree' ? '#5eead4' : '#fbbf24'
+      ctx.save()
+      ctx.setLineDash([3, 2.5])
+      ctx.lineWidth = 1.8
+      ctx.strokeStyle = col
+      ctx.fillStyle = '#0d0f14'
+      ctx.beginPath()
+      ctx.arc(sx, sy, (n.virtual === 'worktree' ? 8 : 6) * Math.min(Math.max(scale, 0.5), 1.4), 0, Math.PI * 2)
+      ctx.fill()
+      ctx.stroke()
+      ctx.restore()
+    }
+
     // 分支头/标签/合并节点外环（仅高 scale 绘制）
     if (drawNodes && scale >= 0.42) {
       ctx.lineWidth = 1.2
       for (let k = 0; k < visCount; k++) {
         const n = st.nodes[this.visBuf[k]]
+        if (n.virtual) continue
         if (!n.isHead && n.tags.length === 0 && !n.isMerge) continue
         const sx = w2sX(n.x), sy = w2sY(n.y)
         const colorIdx = n.isMain ? 0 : n.colorIdx
@@ -442,7 +512,8 @@ export class GraphRenderer {
     const w2sX = (wx: number) => (wx - this.cam.x) * s + this.view.width / 2
     const w2sY = (wy: number) => (wy - this.cam.y) * s + this.view.height / 2
 
-    // 1) PR / 冲突关系弧线（仅当两端节点都在加载列表中）
+    // 1) PR / 冲突 / 合并预检关系弧线（仅当两端节点都在加载列表中）
+    this.badgeRects.length = 0
     for (const link of this.links) {
       const si = st.bySha.get(link.sourceSha)
       const ti = st.bySha.get(link.targetSha)
@@ -472,21 +543,23 @@ export class GraphRenderer {
       ctx.beginPath()
       this.traceCurve(ctx, sn.x, sn.y - 8, c1x, c1y, c2x, c2y, tn.x, tn.y - 8)
       ctx.strokeStyle = color
-      ctx.lineWidth = 1.5
-      ctx.setLineDash(link.status === 'conflict' ? [3, 4] : [6, 5])
-      ctx.globalAlpha = 0.85
+      ctx.lineWidth = link.status === 'clean' ? 2.2 : link.status === 'conflict' ? 2 : 1.5
+      ctx.setLineDash(
+        link.status === 'clean' ? [] : link.status === 'conflict' ? [4, 4] : [6, 5]
+      )
+      ctx.globalAlpha = this.hoverLink === link ? 1 : 0.88
       ctx.stroke()
       ctx.setLineDash([])
       ctx.globalAlpha = 1
 
-      // 绘制 PR 胶囊徽章
+      // 绘制关系胶囊徽章（支持 hover 显示冲突文件详情）
       const label = link.label
       ctx.font = '600 10px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace'
       const tw = ctx.measureText(label).width + 14
       const bx = msx - tw / 2, by = msy - 10
-      ctx.fillStyle = '#11141b'
+      ctx.fillStyle = this.hoverLink === link ? '#1b2330' : '#11141b'
       ctx.strokeStyle = color
-      ctx.lineWidth = 1
+      ctx.lineWidth = this.hoverLink === link ? 1.6 : 1
       ctx.beginPath()
       ctx.roundRect(bx, by, tw, 20, 5)
       ctx.fill()
@@ -495,6 +568,7 @@ export class GraphRenderer {
       ctx.textAlign = 'center'
       ctx.textBaseline = 'middle'
       ctx.fillText(label, msx, msy + 0.5)
+      this.badgeRects.push({ x: bx, y: by - 4, w: tw, h: 28, link })
     }
 
     // 2) Hover 关联边高亮（使用邻接索引 O(degree)）
@@ -594,14 +668,18 @@ export class GraphRenderer {
       const slot = this.labelPool[slotIdx]
       if (slot.sha !== n.sha) {
         slot.sha = n.sha
-        // 只写一次文本内容，平移缩放绝不重写 DOM 文本
-        const refNames = [...n.branches, ...(n.tags.length ? n.tags.map(t => `✦ ${t}`) : [])]
-        slot.refsEl.textContent = refNames.join('  ')
-        slot.refsEl.style.display = refNames.length ? '' : 'none'
-        slot.refsEl.style.color = n.branches.length === 0 && n.tags.length > 0 ? '#fbbf24' : '#5eead4'
-        slot.msgEl.textContent = n.subject
-        slot.metaEl.textContent = n.sha.slice(0, 7)
+        slot.metaEl.textContent = n.virtual === 'worktree' ? '未提交快照' : n.sha.slice(0, 7)
       }
+      // 文本仅在内容变化时写入：分支引用移动、HEAD 切换、工作区统计更新也能立即刷新标签
+      const refText = n.virtual === 'worktree'
+        ? '工作区未提交'
+        : [...n.branches, ...(n.tags.length ? n.tags.map(t => `✦ ${t}`) : [])].join('  ')
+      if (slot.refsEl.textContent !== refText) {
+        slot.refsEl.textContent = refText
+        slot.refsEl.style.display = refText ? '' : 'none'
+        slot.refsEl.style.color = n.virtual === 'stash' || (n.branches.length === 0 && n.tags.length > 0) ? '#fbbf24' : '#5eead4'
+      }
+      if (slot.msgEl.textContent !== n.subject) slot.msgEl.textContent = n.subject
       if (slot.compact !== compact) {
         slot.compact = compact
         slot.msgEl.style.display = compact ? 'none' : ''
@@ -651,7 +729,81 @@ export class GraphRenderer {
     return best
   }
 
+  private hitTestBadge(clientX: number, clientY: number): RelationLink | null {
+    const rect = this.stage.getBoundingClientRect()
+    const sx = clientX - rect.left
+    const sy = clientY - rect.top
+    for (let i = this.badgeRects.length - 1; i >= 0; i--) {
+      const b = this.badgeRects[i]
+      if (sx >= b.x && sx <= b.x + b.w && sy >= b.y && sy <= b.y + b.h) return b.link
+    }
+    return null
+  }
+
+  private hideBadgeTooltip() {
+    if (this.tooltipEl.style.display !== 'none') this.tooltipEl.style.display = 'none'
+    if (this.hoverLink !== null) {
+      this.hoverLink = null
+      this.tipLink = null
+      this.requestDraw(false, true)
+    }
+  }
+
+  private updateBadgeTooltip(link: RelationLink | null, clientX: number, clientY: number) {
+    if (!link) {
+      this.hideBadgeTooltip()
+      return
+    }
+    if (this.hoverLink !== link) {
+      this.hoverLink = link
+      this.requestDraw(false, true)
+    }
+    if (this.tipLink !== link) {
+      this.tipLink = link
+      this.tooltipEl.textContent = ''
+      const title = document.createElement('div')
+      title.className = 'orb-tip-title'
+      title.textContent = link.label
+      this.tooltipEl.appendChild(title)
+      if (link.detailHint) {
+        const sub = document.createElement('div')
+        sub.className = 'orb-tip-sub'
+        sub.textContent = link.detailHint
+        this.tooltipEl.appendChild(sub)
+      }
+      if (link.conflictFiles && link.conflictFiles.length > 0) {
+        const list = document.createElement('div')
+        list.className = 'orb-tip-files mono'
+        const shown = link.conflictFiles.slice(0, 10)
+        for (const f of shown) {
+          const row = document.createElement('div')
+          row.className = 'orb-tip-file'
+          row.textContent = f
+          list.appendChild(row)
+        }
+        if (link.conflictFiles.length > shown.length) {
+          const more = document.createElement('div')
+          more.className = 'orb-tip-more'
+          more.textContent = `… 共 ${link.conflictFiles.length} 个文件，完整列表见右侧预检卡片`
+          list.appendChild(more)
+        }
+        this.tooltipEl.appendChild(list)
+      }
+      this.tooltipEl.style.display = 'block'
+    }
+    const rect = this.stage.getBoundingClientRect()
+    const tw = this.tooltipEl.offsetWidth || 240
+    const th = this.tooltipEl.offsetHeight || 80
+    let left = clientX - rect.left + 14
+    let top = clientY - rect.top + 18
+    if (left + tw > this.view.width - 8) left = Math.max(8, left - tw - 28)
+    if (top + th > this.view.height - 8) top = Math.max(8, top - th - 24)
+    this.tooltipEl.style.left = `${Math.round(left)}px`
+    this.tooltipEl.style.top = `${Math.round(top)}px`
+  }
+
   private onPointerDown = (e: PointerEvent) => {
+    this.hideBadgeTooltip()
     if (e.button !== 0 && e.button !== 1) return
     const n = e.button === 0 ? this.hitTest(e.clientX, e.clientY) : null
     this.drag.pointerId = e.pointerId
@@ -700,7 +852,14 @@ export class GraphRenderer {
       }
       return
     }
-    // 非拖拽 hover
+    // 非拖拽 hover：优先命中关系弧徽章
+    const badge = this.hitTestBadge(e.clientX, e.clientY)
+    if (badge) {
+      this.stage.style.cursor = 'pointer'
+      this.updateBadgeTooltip(badge, e.clientX, e.clientY)
+      return
+    }
+    this.updateBadgeTooltip(null, e.clientX, e.clientY)
     const n = this.hitTest(e.clientX, e.clientY)
     const sha = n ? n.sha : null
     this.stage.style.cursor = sha ? 'pointer' : 'grab'
@@ -720,12 +879,18 @@ export class GraphRenderer {
     this.stage.style.cursor = 'grab'
     if (this.stage.hasPointerCapture(e.pointerId)) this.stage.releasePointerCapture(e.pointerId)
     if (!wasMoved && e.button === 0) {
+      const badge = this.hitTestBadge(e.clientX, e.clientY)
+      if (badge) {
+        this.cb.onBadgeClick?.(badge)
+        return
+      }
       const n = mode === 'node' ? sha : this.hitTest(e.clientX, e.clientY)?.sha ?? null
       if (n) this.cb.onNodeClick?.(n, e.shiftKey || e.ctrlKey || e.metaKey)
     }
   }
 
   private onPointerLeave = () => {
+    this.hideBadgeTooltip()
     if (this.drag.mode === '') {
       this.hoverSha = null
       this.cb.onHoverChange?.(null)
@@ -735,6 +900,7 @@ export class GraphRenderer {
 
   private onWheel = (e: WheelEvent) => {
     e.preventDefault()
+    this.hideBadgeTooltip()
     const rect = this.stage.getBoundingClientRect()
     const sx = e.clientX - rect.left
     const sy = e.clientY - rect.top

@@ -38,3 +38,30 @@ html, body, #app { margin: 0; padding: 0; width: 100%; height: 100%; background:
   color: rgba(100, 116, 139, 0.65);
   margin-top: 1px;
 }
+
+/* 关系弧徽章 hover 浮层（GraphRenderer 直接控制，不走 Vue 模板重渲染） */
+.orb-link-tip {
+  position: absolute;
+  z-index: 30;
+  pointer-events: none;
+  max-width: 360px;
+  background: #11141b;
+  border: 1px solid #2d3648;
+  border-radius: 8px;
+  padding: 9px 11px;
+  color: #dbe3ee;
+  font-size: 11.5px;
+  line-height: 1.5;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.4);
+}
+.orb-tip-title { font-weight: 700; color: #f2f3f5; font-size: 12px; }
+.orb-tip-sub { color: #9ca1ac; font-size: 11px; margin-top: 3px; }
+.orb-tip-files {
+  margin-top: 7px;
+  padding-top: 6px;
+  border-top: 1px solid #24252b;
+  font-size: 11px;
+  color: #fca5a5;
+}
+.orb-tip-file { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 336px; }
+.orb-tip-more { color: #9ca1ac; margin-top: 4px; font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; }

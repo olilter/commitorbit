@@ -26,8 +26,10 @@
 
     <div class="cg-legend">
       <span><i class="lg" style="background:#2bb8a8"></i>主线 / 开放</span>
-      <span><i class="lg" style="background:#fbbf24"></i>评审中 / 标签</span>
+      <span v-if="store.mode === 'local'"><i class="lg" style="background:#34d399"></i>可干净合并</span>
+      <span><i class="lg" style="background:#fbbf24"></i>评审 / 标签</span>
       <span><i class="lg" style="background:#f87171"></i>冲突预警</span>
+      <span v-if="store.mode === 'local' && store.worktree?.hasChanges"><i class="lg-ring"></i>虚线环=未提交</span>
     </div>
   </div>
 </template>
@@ -55,9 +57,12 @@ onMounted(async () => {
   renderer = new GraphRenderer(stageRef.value, {
     onNodeClick: (sha, additive) => store.toggleSelect(sha, additive),
     onHoverChange: (sha) => { store.hoverSha = sha },
+    onBadgeClick: (link) => { renderer?.focusPair(link.sourceSha, link.targetSha) },
     onStats: (s) => Object.assign(hud, s)
   })
+  renderer.setOffsets(store.offsets)
   if (store.layout) renderer.setLayout(store.layout, store.links, false)
+  renderer.setSelection(store.selectedShas.slice())
 
   autoTimer = window.setInterval(() => {
     if (!renderer || store.mode !== 'local' || !store.hasMore || store.loadingMore || !store.layout) return
@@ -76,7 +81,11 @@ onMounted(async () => {
 })
 
 watch(() => store.version, () => {
-  if (renderer && store.layout) renderer.setLayout(store.layout, store.links, true)
+  if (renderer && store.layout) {
+    renderer.setLayout(store.layout, store.links, true)
+    const s = store.takePendingShift()
+    if (s) renderer.compensateShift(s.dx, s.dy)
+  }
 })
 
 watch(() => store.resetToken, async () => {
@@ -95,8 +104,9 @@ watch(() => store.selectedShas, (shas) => {
 function resetView() { renderer?.resetView() }
 function clearOffsets() { renderer?.clearOffsets() }
 function focusSha(sha: string) { renderer?.focusSha(sha, 1) }
+function focusPair(a: string, b: string) { renderer?.focusPair(a, b) }
 
-defineExpose({ resetView, clearOffsets, focusSha })
+defineExpose({ resetView, clearOffsets, focusSha, focusPair })
 onBeforeUnmount(() => {
   if (autoTimer) window.clearInterval(autoTimer)
   renderer?.destroy()
@@ -134,7 +144,6 @@ onBeforeUnmount(() => {
   border: 1px solid #232834;
   font-size: 11.5px;
   color: #aab4c4;
-  backdrop-filter: blur(8px);
   pointer-events: none;
 }
 .hud-item { display: inline-flex; align-items: center; gap: 6px; font-weight: 600; color: #e5edf6; }
@@ -162,14 +171,19 @@ onBeforeUnmount(() => {
   right: 14px;
   bottom: 14px;
   display: flex;
-  gap: 14px;
+  gap: 12px;
+  flex-wrap: wrap;
   font-size: 11px;
   color: #8e9bb0;
-  background: rgba(17, 20, 27, 0.8);
+  background: rgba(17, 20, 27, 0.85);
   padding: 7px 12px;
   border-radius: 8px;
   border: 1px solid #232834;
   pointer-events: none;
 }
 .lg { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 5px; }
+.lg-ring {
+  display: inline-block; width: 8px; height: 8px; border-radius: 50%;
+  border: 1.5px dashed #5eead4; margin-right: 5px; vertical-align: middle;
+}
 </style>

@@ -25,6 +25,7 @@ export interface LayoutNode {
   branches: string[]
   subject: string
   time: number
+  virtual?: 'worktree' | 'stash'
 }
 
 export interface LayoutEdge {
@@ -99,7 +100,8 @@ export function appendLayout(
   state: LayoutState,
   commits: CompactCommit[],
   refs: RefInfo[],
-  defaultBranch: string
+  defaultBranch: string,
+  hints?: Map<string, { lane: number; colorIdx: number }>
 ): void {
   const refsBySha = new Map<string, { branches: string[]; tags: string[] }>()
   for (const r of refs) {
@@ -108,19 +110,93 @@ export function appendLayout(
       entry = { branches: [], tags: [] }
       refsBySha.set(r.sha, entry)
     }
-    if (r.kind === 'tag') entry.tags.push(r.name)
-    else if (r.kind !== 'stash') entry.branches.push(r.name)
+    if (r.kind === 'tag' || r.kind === 'stash') entry.tags.push(r.name)
+    else entry.branches.push(r.name)
   }
 
-  const defBranch = refs.find(r => r.kind === 'branch' && r.name === defaultBranch)
   const isOrbit = state.orientation === 'orbit'
   const n0 = state.count
   const lanes = state.lanes
 
+  // 预留旧节点的提示泳道，避免前插的新节点抢占导致旧节点换道
+  const reservedLanes = new Map<number, number>()
+  if (hints) {
+    for (const c of commits) {
+      if (c.virtual || state.bySha.has(c.sha)) continue
+      const h = hints.get(c.sha)
+      if (h) reservedLanes.set(h.lane, (reservedLanes.get(h.lane) || 0) + 1)
+    }
+  }
+  const pickFreeForNew = (near: number): number => {
+    for (let r = 0; r <= lanes.length + 20; r++) {
+      for (const cand of [near - r, near + r]) {
+        if (cand >= 0 && !lanes[cand] && !(reservedLanes.get(cand) ?? 0)) return cand
+      }
+    }
+    return pickFreeLane(lanes, near)
+  }
+  const consumeHint = (sha: string) => {
+    const h = hints?.get(sha)
+    if (!h) return
+    const left = (reservedLanes.get(h.lane) || 1) - 1
+    if (left <= 0) reservedLanes.delete(h.lane)
+    else reservedLanes.set(h.lane, left)
+  }
+
+  let stashSeq = 0
   for (let k = 0; k < commits.length; k++) {
     const c = commits[k]
     const i = n0 + k
+
+    // 虚拟节点（工作区 / Stash）独立成行，不占用也不污染真实提交的 lanes 状态机
+    if (c.virtual) {
+      state.bySha.set(c.sha, i)
+      const lane = c.virtual === 'worktree' ? state.mainLane : 1 + (stashSeq++ % 3)
+      const colorIdx = c.virtual === 'worktree' ? 0 : 2
+      const bx = isOrbit ? -i * state.colGap : lane * state.colGap
+      const by = isOrbit ? lane * state.laneGap : i * state.laneGap
+      state.nodes[i] = {
+        index: i,
+        sha: c.sha,
+        lane,
+        colorIdx,
+        bx,
+        by,
+        x: bx,
+        y: by,
+        isMerge: false,
+        isHead: false,
+        isMain: false,
+        tags: c.refs ? c.refs.slice() : [],
+        branches: [],
+        subject: c.subject || '',
+        time: c.time || 0,
+        virtual: c.virtual
+      }
+      for (const ps of c.parents) {
+        let targetLane = lane
+        for (let l = 0; l < lanes.length; l++) {
+          if (lanes[l] && lanes[l]!.sha === ps) { targetLane = l; break }
+        }
+        const ei = state.edges.length
+        state.edges.push({
+          childIndex: i,
+          parentSha: ps,
+          laneFrom: lane,
+          laneTo: targetLane,
+          colorIdx: c.virtual === 'worktree' ? 0 : 2,
+          isMergeEdge: false
+        })
+        ;(state.childEdges[i] || (state.childEdges[i] = [])).push(ei)
+        let pel = state.parentEdges.get(ps)
+        if (!pel) { pel = []; state.parentEdges.set(ps, pel) }
+        pel.push(ei)
+      }
+      continue
+    }
+
     state.bySha.set(c.sha, i)
+    consumeHint(c.sha)
 
     // 找到所有期望此提交的泳道：第一条作为主泳道，其余在汇合处释放
     const matching: number[] = []
@@ -128,14 +204,21 @@ export function appendLayout(
       if (lanes[l] && lanes[l]!.sha === c.sha) matching.push(l)
     }
 
+    const hint = hints?.get(c.sha)
     let lane: number
     let colorIdx: number
-    if (matching.length > 0) {
-      lane = matching[0]
-      colorIdx = lanes[lane]!.colorIdx
-      for (let m = 1; m < matching.length; m++) lanes[matching[m]] = null
+    if (matching.length > 0 && (!hint || matching.includes(hint.lane))) {
+      lane = hint && matching.includes(hint.lane) ? hint.lane : matching[0]
+      colorIdx = hint ? hint.colorIdx : lanes[lane]!.colorIdx
+      for (let m = 0; m < matching.length; m++) {
+        if (matching[m] !== lane) lanes[matching[m]] = null
+      }
+    } else if (hint && matching.length === 0) {
+      lane = hint.lane
+      colorIdx = hint.colorIdx
+      lanes[lane] = { sha: c.sha, colorIdx }
     } else {
-      lane = pickFreeLane(lanes, 1)
+      lane = pickFreeForNew(1)
       colorIdx = lane === state.mainLane ? 0 : state.colorSeq++ % PALETTE.length
       lanes[lane] = { sha: c.sha, colorIdx }
     }
@@ -223,6 +306,10 @@ export function computeMainChain(
   const sig = `${def.sha}:${state.count}`
   const cached = mainCache.get(state)
   if (cached && cached.sig === sig) return cached.set
+  for (let i = 0; i < state.count; i++) {
+    const n = state.nodes[i]
+    if (n) n.isMain = false
+  }
   let cur: string | undefined = def.sha
   while (cur) {
     const ci = state.bySha.get(cur)

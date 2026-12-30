@@ -1,4 +1,9 @@
+mod git_cli;
 mod graph;
+mod watcher;
+
+#[cfg(test)]
+mod ipc_tests;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -8,7 +13,15 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             graph::open_repository,
             graph::get_graph_page,
-            graph::get_commit_detail
+            graph::get_commit_detail,
+            graph::refresh_repository,
+            git_cli::get_commit_diff,
+            git_cli::compare_commits,
+            git_cli::get_worktree_overview,
+            git_cli::get_worktree_diff,
+            git_cli::get_stash_diff,
+            git_cli::preview_merge,
+            watcher::stop_repository_watch
         ])
         .run(tauri::generate_context!())
         .expect("error while running CommitOrbit");

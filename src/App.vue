@@ -29,7 +29,7 @@
           <input
             v-model="repoPath"
             class="repo-input mono"
-            placeholder="输入本地 Git 仓库路径，如 E:\IDEA\codehub"
+            placeholder="输入本地 Git 仓库路径，如 E:\commitorbit"
             @keyup.enter="openPath(repoPath)"
           />
           <button class="tb-btn" @click="pickFolder">浏览…</button>
@@ -38,6 +38,19 @@
           </button>
         </div>
 
+        <template v-if="store.mode === 'local'">
+          <div class="sep"></div>
+          <button class="tb-btn" :class="{ accent: store.liveWatch }" @click="store.toggleLiveWatch()">
+            {{ store.liveWatch ? '监听中 · 点击暂停' : '恢复监听' }}
+          </button>
+          <button class="tb-btn" :disabled="store.syncing" @click="store.performRefresh(false)">
+            {{ store.syncing ? '同步中…' : '立即同步' }}
+          </button>
+          <button v-if="store.worktree?.hasChanges" class="tb-btn wt-btn" title="聚焦并查看未提交工作区行级 Diff" @click="openWorktreeNode">
+            未提交改动 ({{ (store.worktree.staged + store.worktree.unstaged + store.worktree.untracked) }})
+          </button>
+        </template>
+
         <div class="sep"></div>
 
         <button class="tb-btn" @click="toggleOrientation">
@@ -45,18 +58,24 @@
         </button>
         <button class="tb-btn" @click="graphRef?.resetView()">回到最新</button>
         <button class="tb-btn" @click="graphRef?.clearOffsets()">重置排布</button>
+        <button class="tb-btn" :class="{ active: widePanel }" title="加宽右侧 Diff 面板" @click="widePanel = !widePanel">
+          {{ widePanel ? '恢复窄栏' : '加宽 Diff 栏' }}
+        </button>
       </div>
     </header>
 
     <div class="subbar">
       <span class="mode-badge" :class="store.mode">{{ store.mode === 'benchmark' ? '模拟星图' : '本地真实仓库' }}</span>
-      <span v-if="store.repoInfo" class="mono sub-item">{{ store.repoInfo.path }}</span>
+      <span v-if="store.mode === 'local'" class="live-badge" :class="{ paused: !store.liveWatch }">
+        ● {{ store.liveWatch ? '.git 实时监听已开启' : '自动监听已暂停' }}
+      </span>
+      <span v-if="store.lastSyncText && store.mode === 'local'" class="sub-item accent">{{ store.lastSyncText }}</span>
+      <span v-if="store.repoInfo" class="mono sub-item path-ellipsis" :title="store.repoInfo.path">{{ store.repoInfo.path }}</span>
       <span class="sub-item">分支/标签：{{ store.refs.length }}</span>
-      <span class="sub-item">已加载节点：<b>{{ store.totalLoaded.toLocaleString() }}</b></span>
-      <span class="sub-item">数据准备：{{ store.metrics.dataMs }}ms</span>
-      <span v-if="store.metrics.lastPageMs" class="sub-item accent">最近翻页：{{ store.metrics.lastPageMs }}ms</span>
+      <span class="sub-item">已加载：<b>{{ store.totalLoaded.toLocaleString() }}</b></span>
+      <span v-if="store.mode === 'local'" class="sub-item">HEAD：{{ store.repoInfo?.headBranch || 'detached' }}</span>
       <div class="spacer"></div>
-      <span class="sub-item muted">操作：滚轮缩放 · 空白拖动平移 · 拖动节点自由排布 · 单击选中 · Shift/连点双选对比</span>
+      <span class="sub-item muted">滚轮缩放 · 空白拖动平移 · 拖节点自由排布 · 单击看行级 Diff · Shift/连点双选对比</span>
     </div>
 
     <div v-if="store.errorMsg" class="err-banner">
@@ -67,12 +86,15 @@
     <main class="main-area">
       <CommitGraph ref="graphRef" />
 
-      <aside class="panel">
+      <aside class="panel" :class="{ wide: widePanel }">
+        <!-- 持续可见的预检结果卡片（点击预检后立即看到，不随切换选区消失） -->
+        <PrecheckList v-if="store.precheckResults.length" @locate="onLocatePrecheck" />
+
         <!-- 未选中 -->
         <template v-if="store.selectedShas.length === 0">
           <h3 class="p-title">提交星轨工作台</h3>
           <p class="p-desc">
-            底层采用固定视口 Canvas 分层绘制 + 虚拟标签池，上方只渲染屏幕内的星轨；提交在数据库外按拓扑与分支泳道排布，支持无限向更早历史延伸。
+            支持外部终端执行 <code>git commit / checkout / stash</code> 后自动生长节点（只监听 .git，不扫描源码目录）；点击任意节点查看完整行级 Diff。
           </p>
 
           <div class="stat-grid">
@@ -82,13 +104,38 @@
             <div class="stat-card"><div class="sc-val mono">{{ store.links.length }}</div><div class="sc-key">关系连线</div></div>
           </div>
 
-          <div class="sec-head">分支引用</div>
+          <!-- M2-D 分支合并预检 -->
+          <div class="sec-head">三方合并冲突预检（内存演练，不改工作区）</div>
+          <div v-if="store.mode === 'local'" class="pre-form">
+            <div class="pre-field">
+              <span class="pre-label">目标分支（合入到这里）</span>
+              <select v-model="store.mergeTargetBranch" class="pre-select mono">
+                <option v-for="b in branchRefsAll" :key="'t-' + b.fullName" :value="b.name">{{ b.name }}</option>
+              </select>
+            </div>
+            <div class="pre-field">
+              <span class="pre-label">源分支（被合入的分支）</span>
+              <select v-model="store.mergeSourceBranch" class="pre-select mono">
+                <option v-for="b in branchRefsAll" :key="'s-' + b.fullName" :value="b.name">{{ b.name }}</option>
+              </select>
+            </div>
+            <div class="pre-actions">
+              <button class="mini-btn primary-mini" :disabled="store.precheckLoading" @click="store.runPrecheckBranches()">
+                {{ store.precheckLoading ? '预检中…' : '预检合并' }}
+              </button>
+              <button class="mini-btn" title="交换源与目标" @click="swapPrecheckBranches">⇄ 互换方向</button>
+            </div>
+            <div class="muted-hint">也可在图上双选两个提交后一键预检；绿实线弧=干净合并，红弧=有冲突文件。</div>
+          </div>
+          <div v-else class="muted-box">打开本地真实仓库后可使用分支冲突预检与未提交节点入图。</div>
+
+          <div class="sec-head">分支引用（点击定位并查看 Diff）</div>
           <div class="branch-list">
             <div
               v-for="b in branchRefs"
               :key="b.fullName"
               class="branch-row"
-              :title="'点击定位到 ' + b.sha.slice(0, 7)"
+              :title="'点击查看 ' + b.name + ' 顶端提交'"
               @click="locateBranch(b.sha)"
             >
               <i class="br-dot" :style="{ background: b.name === store.defaultBranch ? '#2bb8a8' : '#6b8fd6' }"></i>
@@ -98,68 +145,107 @@
             </div>
             <div v-if="!branchRefs.length" class="muted-box">暂无分支</div>
           </div>
+
+          <template v-if="store.mode === 'local' && store.stashes.length">
+            <div class="sec-head">Stash 快照（已合成虚线节点入图）</div>
+            <div class="branch-list">
+              <div v-for="s in store.stashes.slice(0, 12)" :key="s.virtualSha" class="branch-row" @click="openStashNode(s.virtualSha)">
+                <span class="stash-tag mono">{{ s.selector }}</span>
+                <span class="br-name">{{ s.message }}</span>
+              </div>
+            </div>
+          </template>
         </template>
 
         <!-- 单选 -->
         <template v-else-if="store.selectedShas.length === 1">
           <div class="sel-head">
-            <span class="sha-badge mono">{{ store.selectedShas[0].slice(0, 7) }}</span>
+            <span class="sha-badge mono">{{ selectedBadgeText }}</span>
             <div class="spacer"></div>
-            <button class="mini-btn" title="聚焦此提交" @click="graphRef?.focusSha(store.selectedShas[0])">定位</button>
+            <button class="mini-btn" title="聚焦此节点" @click="graphRef?.focusSha(store.selectedShas[0])">定位</button>
             <button class="mini-btn" @click="store.clearSelection()">取消</button>
           </div>
 
-          <template v-if="detail">
-            <div class="msg-box">{{ detail.message }}</div>
-            <div class="meta-line">{{ detail.author }} <span v-if="detail.email">&lt;{{ detail.email }}&gt;</span></div>
-            <div class="meta-line">{{ formatTime(detail.time) }}</div>
-
-            <div v-if="detail.parents.length" class="parents-box">
-              <span class="muted-label">父提交</span>
-              <a v-for="p in detail.parents" :key="p" class="mono parent-link" @click="selectParent(p)">{{ p.slice(0, 7) }}</a>
+          <!-- 工作区虚拟节点 -->
+          <template v-if="store.virtualSelectedKind === 'worktree'">
+            <div class="msg-box">工作区未提交改动（虚拟节点）</div>
+            <div class="meta-line">
+              已暂存 {{ store.worktree?.staged ?? 0 }} · 未暂存 {{ store.worktree?.unstaged ?? 0 }} · 未跟踪 {{ store.worktree?.untracked ?? 0 }}
             </div>
-
-            <div class="sec-head">
-              变更文件（{{ detail.files.length }}）
+            <div class="seg-group diff-scope-group">
+              <button class="seg-btn" :class="{ on: store.worktreeScope === 'all' }" @click="store.setWorktreeScope('all')">全部 (vs HEAD)</button>
+              <button class="seg-btn" :class="{ on: store.worktreeScope === 'unstaged' }" @click="store.setWorktreeScope('unstaged')">未暂存</button>
+              <button class="seg-btn" :class="{ on: store.worktreeScope === 'staged' }" @click="store.setWorktreeScope('staged')">已暂存</button>
             </div>
-            <div v-if="detail.files.length" class="file-list">
-              <div v-for="f in detail.files" :key="f.path" class="file-row">
-                <span class="f-tag" :class="'ft-' + f.changeType.toLowerCase()">{{ f.changeType }}</span>
-                <span class="mono f-path" :title="f.path">{{ f.path }}</span>
-              </div>
-            </div>
-            <div v-else class="muted-box">此提交无文件级变更或信息加载中</div>
+            <DiffViewer :diff="store.activeDiff" :loading="store.activeDiffLoading" :error="store.activeDiffError" />
+            <div class="tip-box">外部执行 <code>git add</code>、<code>git stash</code> 或 <code>git commit</code> 后，监听 .git 变化会自动更新或移除这个虚线环节点。</div>
           </template>
+
+          <!-- Stash 虚拟节点 -->
+          <template v-else-if="store.virtualSelectedKind === 'stash'">
+            <div class="msg-box">{{ store.selectedStashInfo?.selector }} · {{ store.selectedStashInfo?.message || 'Stash 快照' }}</div>
+            <div class="meta-line">{{ store.selectedStashInfo?.time ? formatTime(store.selectedStashInfo.time) : '' }}</div>
+            <div v-if="store.selectedStashInfo?.baseSha" class="parents-box">
+              <span class="muted-label">基提交</span>
+              <a class="mono parent-link" @click="selectParent(store.selectedStashInfo!.baseSha!)">{{ store.selectedStashInfo.baseSha.slice(0, 7) }}</a>
+            </div>
+            <DiffViewer :diff="store.activeDiff" :loading="store.activeDiffLoading" :error="store.activeDiffError" />
+          </template>
+
+          <!-- 真实提交 -->
           <template v-else>
-            <div class="msg-box">{{ selectedLocal?.subject || '提交详情' }}</div>
-            <div class="meta-line">{{ selectedLocal?.author }} · {{ selectedLocal ? formatTime(selectedLocal.time) : '' }}</div>
-            <div class="muted-box" style="margin-top:14px">
-              模拟压测数据为内存生成的拓扑，无磁盘对象库；打开本地真实仓库后可查看完整变更文件列表。
-            </div>
-          </template>
+            <template v-if="detail">
+              <div class="msg-box">{{ detail.message }}</div>
+              <div class="meta-line">{{ detail.author }} <span v-if="detail.email">&lt;{{ detail.email }}&gt;</span></div>
+              <div class="meta-line">{{ formatTime(detail.time) }}</div>
+              <div v-if="detail.parents.length" class="parents-box">
+                <span class="muted-label">父提交</span>
+                <a v-for="p in detail.parents" :key="p" class="mono parent-link" @click="selectParent(p)">{{ p.slice(0, 7) }}</a>
+              </div>
+            </template>
+            <template v-else>
+              <div class="msg-box">{{ selectedLocal?.subject || '提交详情' }}</div>
+              <div class="meta-line">{{ selectedLocal?.author }} · {{ selectedLocal ? formatTime(selectedLocal.time) : '' }}</div>
+              <div v-if="store.mode !== 'local'" class="muted-box" style="margin-top:10px">模拟压测数据无磁盘对象库；打开本地真实仓库后可查看完整行级 Diff。</div>
+            </template>
 
-          <div class="tip-box">再按住 Shift 或单击另一个节点，进入双节点对比模式</div>
+            <DiffViewer v-if="store.mode === 'local'" :diff="store.activeDiff" :loading="store.activeDiffLoading" :error="store.activeDiffError" />
+            <div class="tip-box">再按住 Shift 或单击另一个节点，进入双节点行级对比与合并冲突预检</div>
+          </template>
         </template>
 
         <!-- 双选 -->
         <template v-else>
           <div class="sel-head">
-            <span style="font-weight:600">对比两个提交</span>
+            <span style="font-weight:600">双选对比</span>
             <div class="spacer"></div>
             <button class="mini-btn" @click="store.clearSelection()">清空</button>
           </div>
           <div v-for="(sha, idx) in store.selectedShas" :key="sha" class="pair-card">
             <span class="pair-order mono">{{ idx + 1 }}</span>
             <div style="min-width:0;flex:1">
-              <div class="mono pair-sha">{{ sha.slice(0, 10) }}</div>
-              <div class="pair-msg">{{ store.commitMap.get(sha)?.subject }}</div>
+              <div class="mono pair-sha">{{ displayShaLabel(sha) }}</div>
+              <div class="pair-msg">{{ pairNodeSubject(sha) }}</div>
             </div>
           </div>
-          <div class="msg-box" style="margin-top:10px">
-            图上琥珀色虚线弧即 {{ store.mode === 'local' ? '两提交对比方向（先选为 base，后选为 head）' : 'PR/对比关系预览' }}。点击右侧任一提交详情页可进一步对比文件。
+
+          <template v-if="!pairHasVirtual && store.mode === 'local'">
+            <div class="seg-group diff-scope-group">
+              <button class="seg-btn" :class="{ on: !store.compareThreeDot }" title="直接比较 ① 与 ② 的文件快照差异" @click="store.setCompareThreeDot(false)">两点对比 (①→②)</button>
+              <button class="seg-btn" :class="{ on: store.compareThreeDot }" title="以两分支共同祖先为基准，看 ② 引入的全部改动" @click="store.setCompareThreeDot(true)">三点对比 (merge-base→②)</button>
+            </div>
+            <DiffViewer :diff="store.compareDiff" :loading="store.compareDiffLoading" :error="store.compareDiffError" />
+
+            <div class="sec-head">三方合并预检（源分支合入目标分支）</div>
+            <div class="pre-actions">
+              <button class="mini-btn primary-mini" :disabled="store.precheckLoading" @click="store.runPrecheckSelected('2to1')">将 ② 合入 ①</button>
+              <button class="mini-btn" :disabled="store.precheckLoading" @click="store.runPrecheckSelected('1to2')">将 ① 合入 ②</button>
+            </div>
+            <div class="muted-hint">预检结果弧直接画在星轨图上：绿色实线=无冲突，红色虚线=冲突；悬停弧上徽章查看冲突文件名，点徽章定位弧线。</div>
+          </template>
+          <div v-else class="muted-box" style="margin-top:10px">
+            双选包含工作区 / Stash 虚拟节点：请分别单击虚拟节点查看其行级 Diff，或选择两个真实提交做对比与合并预检。
           </div>
-          <div v-if="compareFilesSummary" class="muted-box" style="margin-top:8px">{{ compareFilesSummary }}</div>
-          <div class="tip-box">M2 路线：在这里接入三方合并冲突预检（红/绿弧直接标在星轨上）与完整 Diff 视图。</div>
         </template>
       </aside>
     </main>
@@ -170,24 +256,29 @@
 import { computed, ref } from 'vue'
 import { open as openDialog } from '@tauri-apps/plugin-dialog'
 import CommitGraph from './components/CommitGraph.vue'
+import DiffViewer from './components/DiffViewer.vue'
+import PrecheckList from './components/PrecheckList.vue'
+import { WORKTREE_SHA } from './core/refresh'
+import type { PrecheckItem } from './stores/graph'
 import { useGraphStore } from './stores/graph'
 import { isTauriRuntime } from './services/git'
 
 const store = useGraphStore()
 const graphRef = ref<InstanceType<typeof CommitGraph> | null>(null)
 const repoPath = ref('')
+const widePanel = ref(false)
 
-
-const branchRefs = computed(() => store.refs.filter(r => r.kind === 'branch').slice(0, 40))
+const branchRefsAll = computed(() => store.refs.filter(r => r.kind === 'branch'))
+const branchRefs = computed(() => branchRefsAll.value.slice(0, 40))
 const maxLane = computed(() => (store.layout ? store.layout.maxLane : 0))
 const selectedLocal = computed(() => (store.selectedShas.length === 1 ? store.commitMap.get(store.selectedShas[0]) : null))
 const detail = computed(() => (store.selectedShas.length === 1 ? store.details[store.selectedShas[0]] : null))
-const compareFilesSummary = computed(() => {
-  if (store.selectedShas.length !== 2) return ''
-  const d1 = store.details[store.selectedShas[0]]
-  const d2 = store.details[store.selectedShas[1]]
-  if (!d1 || !d2) return '提交文件详情加载中…'
-  return `节点 1 变更 ${d1.files.length} 个文件，节点 2 变更 ${d2.files.length} 个文件`
+const pairHasVirtual = computed(() => store.selectedShas.some(s => s === WORKTREE_SHA || s.startsWith('STASH-')))
+
+const selectedBadgeText = computed(() => {
+  if (store.virtualSelectedKind === 'worktree') return '工作区'
+  if (store.virtualSelectedKind === 'stash') return store.selectedStashInfo?.selector || 'stash'
+  return store.selectedShas[0]?.slice(0, 7) || ''
 })
 
 function runBenchmark() {
@@ -210,6 +301,7 @@ function toggleOrientation() {
 function openPath(p: string) {
   const trimmed = p.trim()
   if (!trimmed) return
+  repoPath.value = trimmed
   void store.openRepo(trimmed)
 }
 
@@ -223,13 +315,48 @@ async function pickFolder() {
 }
 
 function locateBranch(sha: string) {
+  store.selectSingle(sha)
   graphRef.value?.focusSha(sha)
-  store.selectedShas = [sha]
 }
 
 function selectParent(sha: string) {
-  store.toggleSelect(sha, false)
+  store.selectSingle(sha)
   graphRef.value?.focusSha(sha)
+}
+
+function openWorktreeNode() {
+  store.selectSingle(WORKTREE_SHA)
+  graphRef.value?.focusSha(WORKTREE_SHA)
+}
+
+function openStashNode(virtualSha: string) {
+  store.selectSingle(virtualSha)
+  graphRef.value?.focusSha(virtualSha)
+}
+
+function displayShaLabel(sha: string) {
+  if (sha === WORKTREE_SHA) return '工作区未提交'
+  if (sha.startsWith('STASH-')) {
+    const s = store.stashes.find(x => x.virtualSha === sha)
+    return s?.selector || 'stash'
+  }
+  return sha.slice(0, 10)
+}
+
+function pairNodeSubject(sha: string) {
+  if (sha === WORKTREE_SHA) return store.commits.find(c => c.sha === sha)?.subject || ''
+  if (sha.startsWith('STASH-')) return store.commits.find(c => c.sha === sha)?.subject || ''
+  return store.commitMap.get(sha)?.subject || ''
+}
+
+function swapPrecheckBranches() {
+  const t = store.mergeTargetBranch
+  store.mergeTargetBranch = store.mergeSourceBranch
+  store.mergeSourceBranch = t
+}
+
+function onLocatePrecheck(item: PrecheckItem) {
+  graphRef.value?.focusPair(item.sourceSha, item.targetSha)
 }
 
 function formatTime(sec: number) {
@@ -240,12 +367,12 @@ function formatTime(sec: number) {
 
 <style scoped>
 .app-shell { display: flex; flex-direction: column; height: 100vh; width: 100vw; overflow: hidden; background: #0a0b0d; color: #dbe3ee; }
-.topbar { display: flex; align-items: center; gap: 16px; padding: 10px 16px; border-bottom: 1px solid #1f2430; background: #101219; flex-wrap: wrap; }
+.topbar { display: flex; align-items: center; gap: 14px; padding: 10px 16px; border-bottom: 1px solid #1f2430; background: #101219; flex-wrap: wrap; }
 .brand { display: flex; align-items: center; gap: 10px; padding-right: 6px; }
 .brand-text { display: flex; align-items: baseline; gap: 6px; }
 .brand-name { font-weight: 700; font-size: 15px; letter-spacing: 0.2px; color: #f1f5f9; }
 .brand-sub { font-size: 12px; color: #5eead4; font-weight: 600; }
-.toolbar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.toolbar { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
 .seg-group { display: flex; }
 .seg-group .tb-btn:first-child { border-top-right-radius: 0; border-bottom-right-radius: 0; }
 .seg-group .tb-btn:last-child { border-top-left-radius: 0; border-bottom-left-radius: 0; margin-left: -1px; }
@@ -253,64 +380,83 @@ function formatTime(sec: number) {
 .tb-btn:hover { border-color: #3f4b63; background: #1d2230; }
 .tb-btn:disabled { opacity: 0.5; cursor: not-allowed; }
 .tb-btn.primary { border-color: rgba(43, 184, 168, 0.5); color: #5eead4; background: rgba(43, 184, 168, 0.1); }
-.tb-btn.accent { background: #1d6e65; border-color: #268d82; color: #fff; font-weight: 600; }
-.tb-btn.accent:hover { background: #238077; }
+.tb-btn.primary.active, .tb-btn.active { border-color: rgba(94, 234, 212, 0.55); color: #5eead4; background: rgba(43, 184, 168, 0.14); }
+.tb-btn.accent { background: rgba(43, 184, 168, 0.16); border-color: rgba(43, 184, 168, 0.5); color: #5eead4; font-weight: 600; }
+.tb-btn.accent:hover { background: rgba(43, 184, 168, 0.24); }
+.tb-btn.wt-btn { border-color: rgba(251, 191, 36, 0.45); color: #fbbf24; background: rgba(251, 191, 36, 0.08); }
 .sep { width: 1px; height: 20px; background: #262c3a; margin: 0 2px; }
 .repo-box { display: flex; align-items: center; gap: 4px; }
-.repo-input { width: 250px; background: #0c0e14; border: 1px solid #2a3140; color: #dbe3ee; border-radius: 6px; padding: 6px 10px; font-size: 12px; outline: none; }
+.repo-input { width: 230px; background: #0c0e14; border: 1px solid #2a3140; color: #dbe3ee; border-radius: 6px; padding: 6px 10px; font-size: 12px; outline: none; }
 .repo-input:focus { border-color: #2bb8a8; }
 
-.subbar { display: flex; align-items: center; gap: 14px; padding: 6px 16px; font-size: 12px; color: #94a3b8; border-bottom: 1px solid #191d26; background: #0c0e13; white-space: nowrap; overflow: hidden; }
-.mode-badge { padding: 2px 8px; border-radius: 4px; font-size: 11px; font-weight: 600; }
+.subbar { display: flex; align-items: center; gap: 12px; padding: 6px 16px; font-size: 12px; color: #94a3b8; border-bottom: 1px solid #191d26; background: #0c0e13; white-space: nowrap; overflow: hidden; }
+.mode-badge { padding: 2px 8px; border-radius: 4px; font-size: 11px; font-weight: 600; flex-shrink: 0; }
 .mode-badge.benchmark { background: rgba(43, 184, 168, 0.12); color: #5eead4; }
 .mode-badge.local { background: rgba(107, 143, 214, 0.16); color: #93b4f5; }
+.live-badge { font-size: 11px; color: #34d399; background: rgba(52, 211, 153, 0.09); border: 1px solid rgba(52, 211, 153, 0.25); border-radius: 4px; padding: 1px 7px; flex-shrink: 0; }
+.live-badge.paused { color: #94a3b8; background: rgba(148, 163, 184, 0.08); border-color: #2a3140; }
 .sub-item b { color: #e2e8f0; }
 .accent { color: #5eead4 !important; }
 .muted { color: #64748b; }
+.path-ellipsis { overflow: hidden; text-overflow: ellipsis; max-width: 260px; }
 .spacer { flex: 1; }
 
 .err-banner { display: flex; align-items: center; justify-content: space-between; background: rgba(248, 113, 113, 0.12); border-bottom: 1px solid rgba(248, 113, 113, 0.3); color: #fca5a5; padding: 8px 16px; font-size: 12.5px; }
 .close-btn { background: none; border: none; color: #fca5a5; cursor: pointer; font-size: 14px; }
 
 .main-area { flex: 1; min-height: 0; display: flex; }
-.panel { width: 330px; flex-shrink: 0; border-left: 1px solid #1f2430; background: #101219; padding: 16px; overflow-y: auto; }
+.panel { width: 360px; flex-shrink: 0; border-left: 1px solid #1f2430; background: #101219; padding: 16px; overflow-y: auto; transition: width 140ms ease; }
+.panel.wide { width: min(680px, 48vw); }
 .p-title { margin: 0 0 8px; font-size: 15px; font-weight: 600; color: #f1f5f9; }
 .p-desc { margin: 0 0 14px; font-size: 12px; line-height: 1.65; color: #8b98ac; }
+.p-desc code { color: #5eead4; font-size: 11.5px; }
 .stat-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 16px; }
 .stat-card { background: #151924; border: 1px solid #232a3a; border-radius: 8px; padding: 10px; }
 .sc-val { font-size: 18px; font-weight: 700; color: #5eead4; }
 .sc-val small { font-size: 11px; font-weight: 400; color: #94a3b8; }
 .sc-key { font-size: 11px; color: #8b98ac; margin-top: 3px; }
-.sec-head { font-size: 12px; font-weight: 600; color: #cbd5e1; margin: 12px 0 8px; }
+.sec-head { font-size: 12px; font-weight: 600; color: #cbd5e1; margin: 14px 0 8px; }
+
+.pre-form { background: #131722; border: 1px solid #232a3a; border-radius: 8px; padding: 10px; }
+.pre-field { margin-bottom: 8px; }
+.pre-label { display: block; font-size: 11px; color: #8b98ac; margin-bottom: 4px; }
+.pre-select { width: 100%; background: #0c0e14; border: 1px solid #2a3140; color: #e2e8f0; border-radius: 5px; padding: 6px 8px; font-size: 12px; outline: none; }
+.pre-select:focus { border-color: #2bb8a8; }
+.pre-actions { display: flex; align-items: center; gap: 8px; margin-top: 8px; flex-wrap: wrap; }
+.muted-hint { font-size: 11px; color: #64748b; line-height: 1.55; margin-top: 8px; }
+
 .branch-list { display: flex; flex-direction: column; gap: 2px; }
 .branch-row { display: flex; align-items: center; gap: 7px; padding: 5px 7px; border-radius: 5px; cursor: pointer; font-size: 12px; }
 .branch-row:hover { background: #1a202e; }
 .br-dot { width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; }
-.br-name { color: #d7e0ee; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.br-head { font-size: 9px; color: #5eead4; border: 1px solid rgba(94, 234, 212, 0.35); border-radius: 3px; padding: 0 3px; }
-.br-sha { margin-left: auto; color: #64748b; font-size: 11px; }
+.br-name { color: #d7e0ee; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; flex: 1; }
+.br-head { font-size: 9px; color: #5eead4; border: 1px solid rgba(94, 234, 212, 0.35); border-radius: 3px; padding: 0 3px; flex-shrink: 0; }
+.br-sha { margin-left: auto; color: #64748b; font-size: 11px; flex-shrink: 0; }
+.stash-tag { font-size: 10px; color: #fbbf24; background: rgba(251, 191, 36, 0.1); border-radius: 3px; padding: 1px 5px; flex-shrink: 0; }
 
 .sel-head { display: flex; align-items: center; gap: 8px; margin-bottom: 12px; }
 .sha-badge { background: rgba(43, 184, 168, 0.15); color: #5eead4; padding: 3px 8px; border-radius: 5px; font-weight: 700; font-size: 13px; }
-.mini-btn { background: #1b2130; border: 1px solid #2d3648; color: #cbd5e1; border-radius: 4px; padding: 3px 8px; font-size: 11px; cursor: pointer; }
-.mini-btn:hover { border-color: #4b5b7a; }
-.msg-box { font-size: 13px; line-height: 1.55; color: #eef2f7; background: #151924; border: 1px solid #232a3a; border-radius: 7px; padding: 10px; margin-bottom: 8px; word-break: break-word; white-space: pre-wrap; }
+.mini-btn { background: #1b2130; border: 1px solid #2d3648; color: #cbd5e1; border-radius: 4px; padding: 4px 10px; font-size: 11.5px; cursor: pointer; }
+.mini-btn:hover:not(:disabled) { border-color: #4b5b7a; background: #232b3d; }
+.mini-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+.primary-mini { border-color: rgba(43, 184, 168, 0.5); color: #5eead4; background: rgba(43, 184, 168, 0.1); }
+.msg-box { font-size: 13px; line-height: 1.55; color: #eef2f7; background: #151924; border: 1px solid #232a3a; border-radius: 7px; padding: 10px; margin-bottom: 8px; word-break: break-word; white-space: pre-wrap; max-height: 140px; overflow-y: auto; }
 .meta-line { font-size: 11.5px; color: #8b98ac; margin-top: 4px; }
 .parents-box { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin-top: 10px; font-size: 11px; }
 .muted-label { color: #64748b; }
 .parent-link { color: #5eead4; cursor: pointer; background: rgba(43,184,168,.08); padding: 2px 6px; border-radius: 4px; }
-.file-list { display: flex; flex-direction: column; gap: 4px; max-height: 320px; overflow-y: auto; }
-.file-row { display: flex; align-items: center; gap: 7px; font-size: 11.5px; background: #141822; padding: 5px 7px; border-radius: 5px; }
-.f-tag { font-size: 9px; font-weight: 700; padding: 1px 4px; border-radius: 3px; flex-shrink: 0; }
-.ft-add { background: rgba(43,184,168,.16); color: #5eead4; }
-.ft-modify { background: rgba(251,191,36,.15); color: #fbbf24; }
-.ft-delete { background: rgba(248,113,113,.16); color: #f87171; }
-.ft-rename, .ft-copy { background: rgba(107,143,214,.18); color: #93b4f5; }
-.f-path { color: #cbd5e1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .muted-box { font-size: 12px; color: #64748b; line-height: 1.6; padding: 8px 10px; border-radius: 6px; background: rgba(255,255,255,.02); }
 .tip-box { margin-top: 14px; font-size: 11.5px; color: #7dd3c8; background: rgba(43,184,168,.07); border: 1px solid rgba(43,184,168,.18); border-radius: 6px; padding: 8px 10px; line-height: 1.5; }
-.pair-card { display: flex; align-items: center; gap: 10px; background: #151924; border: 1px solid #283244; border-radius: 8px; padding: 10px; margin-bottom: 8px; }
-.pair-order { width: 22px; height: 22px; border-radius: 50%; background: #0f3d38; color: #5eead4; border: 1px solid #5eead4; display: flex; align-items: center; justify-content: center; font-weight: 700; font-size: 12px; }
+.tip-box code { color: #5eead4; font-size: 11px; }
+.diff-scope-group { margin-top: 12px; width: 100%; }
+.seg-btn { flex: 1; background: #171b24; border: 1px solid #2a3140; color: #cbd5e1; font-size: 11.5px; padding: 6px 6px; cursor: pointer; }
+.seg-btn:first-child { border-radius: 6px 0 0 6px; }
+.seg-btn:last-child { border-radius: 0 6px 6px 0; }
+.seg-btn + .seg-btn { margin-left: -1px; }
+.seg-btn:hover { background: #1d2230; }
+.seg-btn.on { background: rgba(43, 184, 168, 0.16); color: #5eead4; border-color: rgba(43, 184, 168, 0.5); position: relative; z-index: 1; }
+.pair-card { display: flex; align-items: center; gap: 10px; background: #151924; border: 1px solid #283244; border-radius: 8px; padding: 9px 10px; margin-bottom: 8px; }
+.pair-order { width: 22px; height: 22px; border-radius: 50%; background: #0f3d38; color: #5eead4; border: 1px solid #5eead4; display: flex; align-items: center; justify-content: center; font-weight: 700; font-size: 12px; flex-shrink: 0; }
 .pair-sha { font-size: 12.5px; color: #e2e8f0; font-weight: 600; }
 .pair-msg { font-size: 11px; color: #8b98ac; margin-top: 3px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 </style>
