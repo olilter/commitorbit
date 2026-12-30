@@ -108,6 +108,8 @@ export interface MergePreview {
   sourceSha: string
   targetSha: string
   mergeBase: string | null
+  /** 预检输出超过 4MiB 被截断：此时 clean 必为 false，前端提示结果过大未完全列出 */
+  truncated?: boolean
 }
 
 export interface RefreshResult {
@@ -116,6 +118,7 @@ export interface RefreshResult {
   headPage: GraphPage
   totalCount: number
   historyRewritten: boolean
+  addedTruncated?: boolean
 }
 
 export interface RepoChangedPayload {
@@ -142,6 +145,8 @@ export interface UndoEntry {
   kind: string
   prevHeadRef: string | null
   prevHeadOid: string | null
+  expectedHeadRef?: string | null
+  expectedHeadOid?: string | null
   changes: RefSnapshot[]
   createdAt: number
 }
@@ -189,5 +194,7 @@ export interface FileConflictSides {
 export interface DiffJumpTarget {
   oldLine?: number | null
   newLine?: number | null
+  /** 指定优先匹配新行号还是旧行号，避免 oldLine 命中上下文/删除行导致定位偏移 */
+  prefer?: 'new' | 'old'
   seq: number
 }

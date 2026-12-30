@@ -22,7 +22,7 @@
           :key="b.fullName"
           class="bp-branch-row"
           :class="{ current: isCurrentBranch(b.name, b.isHead) }"
-          :title="isCurrentBranch(b.name, b.isHead) ? '当前所在分支' : '点击切换到 ' + b.name"
+          :title="isCurrentBranch(b.name, b.isHead) ? '当前所在分支（无需切换）' : '点击切换到 ' + b.name"
           @click="doSwitch(b.name, false)"
         >
           <span class="bp-bname mono">{{ b.name }}</span>
@@ -137,6 +137,8 @@ function isCurrentBranch(name: string, _isHead: boolean): boolean {
 
 async function doSwitch(name: string, detach: boolean) {
   if (store.opsBusy) return
+  // 当前所在分支不重复执行 git switch，避免生成无意义的 Undo 记录
+  if (!detach && store.repoInfo?.headBranch === name) return
   const info = await store.runSwitchBranch(name, detach)
   if (info && !detach) {
     // 切换成功后保留面板可见新 HEAD，并把视图定位到新 HEAD 提交

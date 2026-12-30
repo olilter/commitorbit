@@ -20,7 +20,7 @@
       </template>
 
       <div v-if="diff.truncated" class="dv-notice">
-        差异规模较大，已限制单次展示的文件数 / 正文字节预算；可折叠后逐个展开文件查看。
+        差异规模较大，部分文件正文已省略或截断（文件数与上方 +/- 行数统计来自 git numstat，保持准确；省略正文的小文件可在仓库内查看）。
       </div>
       <div v-if="!compact && expandNotice" class="dv-notice">{{ expandNotice }}</div>
 
@@ -44,8 +44,14 @@
           </span>
           <span class="dv-stats mono"><b class="dv-add">+{{ f.additions }}</b> <b class="dv-del">-{{ f.deletions }}</b></span>
         </div>
-        <div v-else-if="diff.files.length > 1" class="dv-compact-head mono">
+        <div v-else class="dv-compact-head mono" :title="'点击展开/折叠正文（约 ' + countLines(f.patch) + ' 行）'" @click="toggleFile(f.path)">
+          <span class="dv-caret">{{ expanded.has(f.path) ? '▾' : '▸' }}</span>
           {{ f.path }} <span class="dv-add">+{{ f.additions }}</span>/<span class="dv-del">-{{ f.deletions }}</span>
+          <span v-if="!isExpanded(f) && !f.isBinary" class="dv-fold-hint">（点击展开正文）</span>
+        </div>
+
+        <div v-if="compact && !isExpanded(f) && !f.isBinary" class="dv-note-box dv-fold-box">
+          为保证界面流畅，超过自动展开预算（{{ COMPACT_AUTO_MAX_LINES }} 行）的文件默认折叠。<button class="dv-mini" @click="toggleFile(f.path)">展开全文</button>
         </div>
 
         <div v-if="isExpanded(f)" class="dv-file-body">
@@ -102,6 +108,7 @@ const props = defineProps<{
 }>()
 
 const rootRef = ref<HTMLDivElement | null>(null)
+const COMPACT_AUTO_MAX_LINES = 4000
 
 // WeakMap 以文件对象身份缓存解析结果，切换 diff 后旧对象被自然回收，不占长期内存
 const hunkCache = new WeakMap<DiffFile, DiffHunk[]>()
@@ -130,14 +137,16 @@ function countLines(s: string): number {
 function defaultExpanded(d: DiffResult | null): Set<string> {
   const set = new Set<string>()
   if (!d) return set
-  let budget = 2600
+  // 紧凑模式单文件同样受行预算约束，防止 2MB 补丁一次性生成十几万行 DOM 卡死界面
+  const perFileCap = props.compact ? COMPACT_AUTO_MAX_LINES : 2200
+  let budget = props.compact ? COMPACT_AUTO_MAX_LINES : 2600
   let count = 0
   for (const f of d.files) {
-    if (count >= 12 || budget <= 0) break
+    if (count >= (props.compact ? 2 : 12) || budget <= 0) break
     if (f.isBinary || !f.patch) continue
     const len = countLines(f.patch)
-    if (count > 0 && len > budget) continue
-    if (len > 2200 && count > 0) continue
+    // 第一个文件也必须检查硬上限（不再因 count > 0 条件绕过预算）
+    if (len > perFileCap || len > budget) continue
     set.add(f.path)
     budget -= len
     count++
@@ -151,7 +160,6 @@ watch(() => props.diff, (d) => {
 }, { immediate: true })
 
 function isExpanded(f: DiffFile): boolean {
-  if (props.compact && props.diff?.files.length === 1) return true
   return expanded.value.has(f.path)
 }
 
@@ -164,9 +172,9 @@ function inRanges(val: number | null, ranges?: [number, number][]): boolean {
 function isJumpLine(ln: DiffLine): boolean {
   const jt = props.jumpTarget
   if (!jt) return false
-  if (jt.newLine != null && ln.newLine === jt.newLine) return true
-  if (jt.oldLine != null && ln.oldLine === jt.oldLine) return true
-  return false
+  const prefer = jt.prefer ?? (jt.newLine != null ? 'new' : 'old')
+  if (prefer === 'new') return jt.newLine != null && ln.newLine === jt.newLine && ln.type !== 'DELETE'
+  return jt.oldLine != null && ln.oldLine === jt.oldLine && ln.type !== 'ADD'
 }
 
 function rowClass(ln: DiffLine): Record<string, boolean> {
@@ -300,7 +308,10 @@ function collapseAll() {
 .dl-meta { background: rgba(255, 255, 255, 0.03); }
 .dl-meta .code { color: #64748b; font-style: italic; }
 .dv-wrap.compact { margin-top: 0; gap: 4px; }
-.dv-compact-head { padding: 4px 8px; font-size: 10.5px; color: #94a3b8; background: #131822; border-top: 1px solid #232a3a; }
+.dv-compact-head { padding: 5px 8px; font-size: 10.5px; color: #94a3b8; background: #131822; border-top: 1px solid #232a3a; cursor: pointer; display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
+.dv-compact-head:hover { background: #1a2130; color: #cbd5e1; }
+.dv-fold-hint { color: #7dd3c8; font-size: 10px; }
+.dv-fold-box { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .dv-line.dv-hl-old { box-shadow: inset 3px 0 0 #fbbf24; }
 .dv-line.dv-hl-old .code { background: rgba(251, 191, 36, 0.1); }
 .dv-line.dv-hl-new { box-shadow: inset 3px 0 0 #2bb8a8; }

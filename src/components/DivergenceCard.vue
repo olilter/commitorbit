@@ -127,6 +127,26 @@ watch(() => d.value?.aSha + '|' + d.value?.bSha, () => {
 const shownAhead = computed(() => (d.value?.aheadShas || []).slice(0, limitA.value))
 const shownBehind = computed(() => (d.value?.behindShas || []).slice(0, limitB.value))
 
+// 未加载进图的独有提交：低并发按需补齐 subject（缓存于 store.details，本地去重防重复请求）
+const requestedSubjects = new Set<string>()
+let subjectFetchRun = 0
+async function pumpSubjectPrefetch() {
+  const run = ++subjectFetchRun
+  const queue = [...shownAhead.value, ...shownBehind.value].filter(
+    sha => !store.commitMap.has(sha) && !store.details[sha] && !requestedSubjects.has(sha)
+  )
+  let cursor = 0
+  const worker = async () => {
+    while (cursor < queue.length && run === subjectFetchRun) {
+      const sha = queue[cursor++]
+      requestedSubjects.add(sha)
+      await store.loadDetail(sha)
+    }
+  }
+  await Promise.all(Array.from({ length: 6 }, worker))
+}
+watch([shownAhead, shownBehind], () => { void pumpSubjectPrefetch() }, { immediate: true })
+
 const loadedStats = computed(() => {
   void store.version // 翻页 / 自动刷新后重算已加载命中数
   const dd = d.value
@@ -138,7 +158,7 @@ const loadedStats = computed(() => {
 })
 
 function subjectOf(sha: string): string {
-  return store.commitMap.get(sha)?.subject || store.details[sha]?.message.split('\n')[0] || ''
+  return store.commitMap.get(sha)?.subject || store.details[sha]?.message.split('\n')[0] || '…'
 }
 </script>
 

@@ -127,4 +127,66 @@ function assert(cond, msg) {
   assert(r.verdict === 'no-edits' && r.overlapCount === 0, 'case8 空 patch 应返回 no-edits')
 }
 
-console.log(JSON.stringify({ ok: true, suite: 'test:m4', cases: 8 }))
+// 9) P1-2 回归：约 586KB+ 的 20 万行纯删除补丁与 20 万行纯新增补丁不得抛 RangeError 栈溢出
+{
+  const n = 200000
+  const parts = [`@@ -1,${n} +0,0 @@`]
+  for (let i = 1; i <= n; i++) parts.push(`-r${i}`)
+  const bigDel = parts.join('\n') + '\n'
+  assert(bigDel.length < 2 * 1024 * 1024, `case9 测试补丁应小于后端 2MB 截断阈值，实际 ${bigDel.length}`)
+  const t0 = performance.now()
+  const rDel = analyzeConflictOverlap('big-del.txt', bigDel, '@@ -2,2 +2,2 @@\n-ctx2\n+new2\n ctx3\n')
+  const msDel = performance.now() - t0
+  assert(rDel.sourceDels === n || rDel.targetDels === n, `case9 20 万删除行统计须准确，实际 targetDel=${rDel.targetDels} sourceDel=${rDel.sourceDels}`)
+  assert(rDel.overlapCount >= 1, 'case9 删除区间 [1..200000] 与对侧修改应检出重叠')
+  // 纯新增交错块同样不能 Math.min/max 展开溢出
+  const insParts = [`@@ -0,0 +1,${n} @@`]
+  for (let i = 1; i <= n; i++) insParts.push(`+r${i}`)
+  const rIns = analyzeConflictOverlap('big-ins.txt', insParts.join('\n'), '@@ -0,0 +1,1 @@\n+other\n')
+  assert(rIns.targetAdds === n, `case9 20 万新增行统计须准确，实际 ${rIns.targetAdds}`)
+  assert(msDel < 1500, `case9 20 万行删除分析耗时应远低于阈值，实际 ${msDel.toFixed(1)}ms`)
+}
+
+// 10) P1-3 回归：目标侧隔行插入 + 源侧大段删除的密集交错块（原 1107ms 卡主线程场景）应快速完成
+{
+  const n = 20000
+  const tParts = ['@@ -1,20000 +1,30000 @@']
+  const sParts = ['@@ -1,20000 +1,1 @@']
+  for (let i = 1; i <= n; i++) {
+    tParts.push(` ctx${i}`)
+    if (i < n) { tParts.push(`+ins-t-${i}`); tParts.push(` ctx${i}`) }
+    sParts.push(`-del-s-${i}`)
+  }
+  // 注意上面 tParts 同一 ctx 行号重复不代表真实 hunk 编号，用连续原文件行号构造交错场景
+  const tClean = ['@@ -1,20000 +1,30000 @@']
+  for (let i = 1; i <= n; i++) {
+    tClean.push(` ctx${i}`)
+    tClean.push(`+ins-${i}`)
+  }
+  void tParts
+  const t0 = performance.now()
+  const r = analyzeConflictOverlap('dense.txt', tClean.join('\n') + '\n', sParts.join('\n') + '\n')
+  const ms = performance.now() - t0
+  assert(r.sourceEditGroupCount >= 1, 'case10 源侧有大段删除')
+  assert(ms < 600, `case10 密集交错块分析耗时应 < 600ms（原平方算法需 1.1s+），实际 ${ms.toFixed(1)}ms`)
+}
+
+// 11) 输入规模护栏与计算预算护栏：触发时显式降级 degraded=true 并给出解释文案
+{
+  const small = '@@ -10,2 +10,2 @@\n-old10\n+t10\n ctx11\n'
+  const rLines = analyzeConflictOverlap('guard.txt', small, small, { limits: { maxTotalDiffLines: 1 } })
+  assert(rLines.degraded === true && rLines.headline.includes('补丁规模过大'), 'case11 行数护栏应触发降级')
+  // 高度重叠包络 + 极小预算 → 扫描预算超限降级
+  const mkDense = (prefix) => {
+    const arr = ['@@ -1,2000 +1,2000 @@']
+    for (let i = 1; i <= 2000; i++) {
+      arr.push(i % 2 === 0 ? `-a${i}` : ` ctx${i}`)
+      if (i % 2 === 0) arr.push(`+${prefix}${i}`)
+    }
+    return arr.join('\n')
+  }
+  const rBudget = analyzeConflictOverlap('budget.txt', mkDense('t'), mkDense('s'), { limits: { maxWorkSteps: 5000 } })
+  assert(rBudget.degraded === true, 'case11 计算预算护栏超限时必须降级而非长时间运算')
+}
+
+console.log(JSON.stringify({ ok: true, suite: 'test:m4', cases: 11 }))

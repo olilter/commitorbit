@@ -49,21 +49,31 @@ npm run tauri dev
 ```
 启动后窗口默认展示 **10 万节点模拟星轨压测**。输入本地 Git 仓库路径（如 `E:\IDEA\codehub`）点击「打开仓库」即可查看真实提交星轨、行级 Diff 与合并冲突预检；在终端对该仓库执行 `git commit` 等操作，星轨会自动生长。
 
-### 打包免服务器单文件 Debug EXE（内嵌前端 dist，不依赖 Vite 运行）
+### 打包免服务器单文件 EXE（内嵌前端 dist，不依赖 Vite 运行）
 ```powershell
+# Release EXE（日常大仓压测与分发推荐；首次编译 Rust 依赖较久）
+npm run exe:release
+# 产物：E:\commitorbit\src-tauri\target\release\commitorbit.exe
+
+# Debug EXE（增量编译快，仅用于快速调试）
 npm run exe:debug
-# 产物：E:\commitorbit\src-tauri\target\debug\commitorbit.exe
+# 产物：E:\commitorbit\src-tauri\target\debug\commitorbit.exe（约 23 MB）
 ```
+
+> **Debug vs Release 性能差异**：未开优化的 Rust `gix` 遍历在 10 万提交仓库上，Debug EXE 打开约 5.65s、无变化刷新约 7.58s；Release EXE（`lto = "thin"`、`codegen-units = 1`）分别约 **0.48s / 0.50s**。因此验证大仓库流畅度时请使用 `exe:release`。
 
 ### 运行自动化验证
 ```powershell
-npm run test:layout        # 10 万布局耗时 / 严格拓扑校验 / 追加 5 万老节点零位移
+npm run test:layout        # 10 万布局耗时（含宽松性能阈值护栏）/ 严格拓扑校验 / 追加 5 万老节点零位移
 npm run test:m2            # M2 前插合并严格拓扑 / 镜头补偿屏幕零位移 / 虚拟节点 / Diff hunk 解析
-npm run test:m4            # M4-B 行号区间重叠 / 纯插入点 / 紧邻边界 / 传递簇合并去重纯函数测试
+npm run test:m4            # M4-B 行号区间重叠 / 20 万行大补丁栈安全 / 密集交错性能护栏 / 降级预算（11 项）
+npm run test:regression    # 真实打包 Pinia store + Mock IPC：过期 Diff 竞态丢弃、前插游标偏移与空页续拉
 npm run typecheck          # vue-tsc 类型检查
+npm run build              # 类型检查 + Vite 生产构建（含 conflict.worker 独立分包与 CSP 产物）
 cd src-tauri; $env:Path = "$env:USERPROFILE\.cargo\bin;$env:Path"; cargo test --lib
-# Rust 单测（共 13 项）含：拓扑分页、Diff 行数与三方合并预检、工作区与 Stash、notify 防抖过滤、
-# M3 写操作/Undo CAS/冲突来源、M4 分叉归因与特殊文件名两侧 Diff，
+# Rust 单测（共 18 项，全部在系统临时目录自建仓，不依赖本机固定路径）含：拓扑分页与游标越界保护、
+# Diff 精确 numstat 与 "---" 内容行计数、merge-tree 超 4MiB 截断绝不判 clean、
+# M3 写操作/Undo CAS/外部 HEAD 漂移拒绝/特殊文件名 pathspec 字面化、M4 分叉归因，
 # 以及基于 Tauri mock runtime 的完整 IPC 参数序列化 + 外部 git 提交触发 repo-changed 事件验证
 ```
 
@@ -90,11 +100,20 @@ cd src-tauri; $env:Path = "$env:USERPROFILE\.cargo\bin;$env:Path"; cargo test --
 ## 已实现（M4 里程碑：本地分叉与冲突行级归因）
 
 - **M4-A 分叉归因视图（为什么这两个分支岔开了）**：双选任意两个真实提交/分支头自动分析，也可在预检卡片点「分析分叉归因」。后端 `analyze_divergence` 计算 merge-base、`rev-list --count` 精确计数与最多 5000 条独有提交列表（无共同祖先的 unrelated histories 明确提示不报错）。右栏归因卡展示可点击聚焦的共同祖先、A/B 各自独有提交统计与分批列表（点击任意提交直接看其说明与行级 Diff，不冲掉归因卡），并智能提示「一侧已完全包含在另一侧」。星轨上高亮 A 侧孔雀青与 B 侧琥珀两条分叉链路及亮白双环共同祖先、淡化无关主干；所有绘制仅遍历视口可见候选节点（O(visible)），翻页后自动保持。
-- **M4-B 冲突行级归因（到底哪几行撞车了）**：在预检卡展开冲突文件列表，点击任一文件即可打开双栏行级归因（自动加宽右栏，全部基于 git 数据的确定性算法，零 AI 幻觉）。后端用 `git --literal-pathspecs diff` 分别取 `merge-base→目标分支` 与 `merge-base→源分支` 的单文件 patch；前端纯函数 `analyzeConflictOverlap` 抽出连续编辑块映射回原文件行号区间，区分**区间重叠**（含同点纯插入、插入落入对方删除/修改区内部）与**紧邻边界提示**，用并查集合并传递相交的冲突簇避免重复计行数，生成模板化中文说明（如「两侧都修改了原文件第 42–58 行：目标分支改了 +12/-8 行，源分支改了 +5/-3 行」）与估算合并后行位置。下方并排两栏复用紧凑模式 `DiffViewer` 渲染两侧 hunk、用青色/琥珀左线框高亮重叠改动行，点击区间卡片按钮直接平滑滚动并高亮对应代码行。
+- **M4-B 冲突行级归因（到底哪几行撞车了）**：在预检卡展开冲突文件列表，点击任一文件即可打开双栏行级归因（自动加宽右栏，全部基于 git 数据的确定性算法，零 AI 幻觉）。后端用 `git --literal-pathspecs diff` 分别取 `merge-base→目标分支` 与 `merge-base→源分支` 的单文件 patch；前端纯函数 `analyzeConflictOverlap`（由 Web Worker 移出主线程执行，8 秒超时或超预算自动降级为提示）抽出连续编辑块映射回原文件行号区间，区分**区间重叠**（含同点纯插入、插入落入对方删除/修改区内部）与**紧邻边界提示**，用并查集合并传递相交的冲突簇避免重复计行数，生成模板化中文说明（如「两侧都修改了原文件第 42–58 行：目标分支改了 +12/-8 行，源分支改了 +5/-3 行」）与估算合并后行位置。下方并排两栏复用紧凑模式 `DiffViewer` 渲染两侧 hunk、用青色/琥珀左线框高亮重叠改动行，点击区间卡片按钮直接平滑滚动并高亮对应代码行。行级归因结果仅为辅助参考，**是否冲突始终以合并预检 `git merge-tree` 结果为准**。
+
+## 代码审查加固（P1 / P2 / P3）
+
+针对 M4 后全面代码审查报告已完成加固：
+- **合并预检截断安全**：`run_git_capped` 超限杀进程后保留真实退出码并置 `truncated`（按 `\0`/`\n` 边界截断，stdin 关闭、stdout/stderr 双管道持续排空防 EPIPE、带超时杀进程树），`MergePreview.clean` 在 `truncated=true` 时强制为 `false`，UI 显示「大量冲突（已截断）」；`merge-base` 非 0/1 退出码（如 128）不再误判为「无共同祖先」。
+- **行级归因算法与线程加固**：去掉大数组 `Math.min(...arr)` 展开（20 万行补丁不爆栈）；包络扫描线 + 区间超集过滤 + 路径压缩并查集替代 O(E²) 全对合并；工作步数/行数预算超限降级；分析移入 `src/workers/conflict.worker.ts` Web Worker（8s 超时降级，关闭面板主动取消）；「紧邻」文案校准为不保证无冲突。
+- **Diff 精确统计与 Undo 安全**：hunk 内按首字符统计并另跑 `--numstat -z --no-ext-diff` 精确增删行；`rev-list` 加 `--literal-pathspecs`；`switch` Undo 校验外部终端 HEAD 漂移（不符返回 `HEAD_DRIFTED`）；子进程统一 `LC_ALL=C`、stdin null 与进程树清理。
+- **刷新与分页竞态**：所有早退分支统一递增 Diff 序号防过期回填；前插新提交后游标同步偏移、全重复空页自动续拉；无变化刷新不整图重排；`added` 上限 2000 截断提示；`historyRewritten` 保留已加载深度；`get_graph_page` 锁内只切片锁外解码并拒绝非法游标、防 `offset+limit` 溢出；linked worktree 定位公共 git dir 监听与 stash reflog。
+- **渲染与工程化**：Canvas 每帧 DPR 检测、HUD 统计活动帧总绘制耗时与空闲态、横向拖拽节点裁剪补画、布局 `laneIndex` 加速与 hint 占用检查；开启 Tauri CSP；Rust 测试全部自建仓去硬编码路径，新增 store 级竞态/分页回归测试与 Release EXE 脚本。
 
 ## 路线图状态
 
 > **产品原则**：CommitOrbit 始终是**纯本地、零外部服务依赖的轻量单文件桌面工具**（双击 EXE 即用，不要求联网或运行其他服务）。
 > 原「对接 CodeHub 云端 API 拉取 PR」与「接入 Ollama 本地大模型解释冲突」方案已于 2026-12-31 **明确废弃**。「为什么会分叉 / 为什么会冲突」全部改由**确定性本地算法**回答。
 >
-> **截至 2026-12-31，规划中的 M1 → M2 → M3 → M4 四个里程碑已全部实现并通过验收**（build / test:layout / test:m2 / test:m4 / cargo test 13 项 / 单文件 Debug EXE 打包全绿）。
+> **截至 2026-12-31，规划中的 M1 → M2 → M3 → M4 四个里程碑已全部实现，并通过代码审查加固验收**（`build` / `test:layout` / `test:m2` / `test:m4` 11 项 / `test:regression` / `cargo test` 18 项全绿）。

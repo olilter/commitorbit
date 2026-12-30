@@ -65,6 +65,9 @@ pub struct UndoEntry {
     pub kind: String, // switch | ref-update
     pub prev_head_ref: Option<String>,
     pub prev_head_oid: Option<String>,
+    /// 本工具操作完成后预期的 HEAD 分支引用与提交，Undo 前校验外部未漂移
+    pub expected_head_ref: Option<String>,
+    pub expected_head_oid: Option<String>,
     pub changes: Vec<RefSnapshot>,
     pub created_at: i64,
 }
@@ -141,7 +144,8 @@ pub(crate) fn run_git_ops(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_EDITOR", "true");
+        .env("GIT_EDITOR", "true")
+        .env("LC_ALL", "C");
     #[cfg(target_os = "windows")]
     cmd.creation_flags(CREATE_NO_WINDOW);
 
@@ -161,28 +165,28 @@ pub(crate) fn run_git_ops(
             Ok(Some(st)) => break Some(st),
             Ok(None) => {
                 if started.elapsed() >= timeout {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    crate::git_cli::kill_process_tree(&mut child);
                     timed_out = true;
                     break None;
                 }
                 std::thread::sleep(Duration::from_millis(25));
             }
             Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = out_handle.join();
-                let _ = err_handle.join();
+                crate::git_cli::kill_process_tree(&mut child);
                 return Err(OpsError::git(format!("等待 git 进程结束失败: {e}")));
             }
         }
     };
 
-    let out_bytes = out_handle.join().unwrap_or_default();
-    let err_bytes = err_handle.join().unwrap_or_default();
-    let stderr = trim_cap(strip_ansi(&String::from_utf8_lossy(&err_bytes)).trim().to_string(), 4000);
+    // 超时路径下 drain 线程若因外部残留句柄未 EOF 也不阻塞主流程 join
+    let out_bytes_res = join_with_timeout(out_handle, if timed_out { Duration::from_millis(300) } else { Duration::from_secs(5) });
+    let err_bytes_res = join_with_timeout(err_handle, Duration::from_secs(5));
+    let err_bytes = err_bytes_res.unwrap_or_default();
+    let stderr_final = trim_cap(strip_ansi(&String::from_utf8_lossy(&err_bytes)).trim().to_string(), 4000);
+    let out_bytes = out_bytes_res.unwrap_or_default();
 
     if timed_out {
+        let stderr = stderr_final;
         return Err(OpsError::new(
             "TIMEOUT",
             format!(
@@ -195,9 +199,21 @@ pub(crate) fn run_git_ops(
 
     Ok(CmdOut {
         stdout: out_bytes,
-        stderr,
+        stderr: stderr_final,
         code: status.and_then(|s| s.code()).unwrap_or(-1),
     })
+}
+
+/// 有界等待后台管道排空线程，防止极端情况下孙进程残留导致主流程无限 join。
+fn join_with_timeout<T: Send + 'static>(
+    handle: std::thread::JoinHandle<T>,
+    timeout: Duration,
+) -> Option<T> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(handle.join());
+    });
+    rx.recv_timeout(timeout).ok().and_then(|r| r.ok())
 }
 
 pub(crate) fn run_git_strs(
@@ -430,6 +446,11 @@ pub(crate) fn create_branch_inner(
         return Err(classify_failure(&ctx, &out));
     }
 
+    let (expected_head_ref, expected_head_oid) = if checkout {
+        head_snapshot(canonical_path)
+    } else {
+        (None, None)
+    };
     let full_ref = format!("refs/heads/{name}");
     push_undo_entry(
         st,
@@ -440,6 +461,8 @@ pub(crate) fn create_branch_inner(
             kind: if checkout { "switch".to_string() } else { "ref-update".to_string() },
             prev_head_ref,
             prev_head_oid,
+            expected_head_ref,
+            expected_head_oid,
             changes: vec![RefSnapshot {
                 ref_full_name: full_ref,
                 old_oid: None,
@@ -486,6 +509,7 @@ pub(crate) fn switch_branch_inner(
         return Err(classify_failure(&ctx, &out));
     }
 
+    let (expected_head_ref, expected_head_oid) = head_snapshot(canonical_path);
     push_undo_entry(
         st,
         canonical_path,
@@ -495,6 +519,8 @@ pub(crate) fn switch_branch_inner(
             kind: "switch".to_string(),
             prev_head_ref,
             prev_head_oid,
+            expected_head_ref,
+            expected_head_oid,
             changes: Vec::new(),
             created_at: 0,
         },
@@ -546,6 +572,8 @@ pub(crate) fn create_tag_inner(
             kind: "ref-update".to_string(),
             prev_head_ref,
             prev_head_oid,
+            expected_head_ref: None,
+            expected_head_oid: None,
             changes: vec![RefSnapshot {
                 ref_full_name: ref_full,
                 old_oid: None,
@@ -713,6 +741,34 @@ pub(crate) fn undo_last_inner(st: &AppState, canonical_path: &str) -> Result<Rep
     // 2) 检出类回退：用 git switch 切回原 HEAD（Git 自带脏工作区保护；绝不 reset --hard）。
     //    若脏工作区会丢改动，git switch 在修改任何文件前即报错，条目保留在栈内供稍后重试。
     if entry.kind == "switch" {
+        // 外部 HEAD 漂移校验：本工具切到 B 后用户在外部切到了 C，不能盲目把用户从 C 切回 A
+        if entry.expected_head_ref.is_some() || entry.expected_head_oid.is_some() {
+            let (cur_ref, cur_oid) = head_snapshot(canonical_path);
+            let expected_label = entry
+                .expected_head_ref
+                .as_deref()
+                .map(|r| short_ref_display(&Some(r.to_string())))
+                .or_else(|| entry.expected_head_oid.as_deref().map(|o| o.chars().take(7).collect()))
+                .unwrap_or_else(|| "原分支".to_string());
+            let current_label = cur_ref
+                .as_deref()
+                .map(|r| short_ref_display(&Some(r.to_string())))
+                .or_else(|| cur_oid.as_deref().map(|o| format!("{} (游离)", &o[..7])))
+                .unwrap_or_else(|| "未知".to_string());
+            let matches_expected = if let Some(exp_ref) = &entry.expected_head_ref {
+                cur_ref.as_deref() == Some(exp_ref.as_str())
+            } else {
+                cur_ref.is_none() && cur_oid == entry.expected_head_oid
+            };
+            if !matches_expected {
+                return Err(OpsError::new(
+                    "HEAD_DRIFTED",
+                    format!(
+                        "当前分支已在外部变更（当前为 {current_label}，预期为 {expected_label}），为避免切走你在外部终端刚切换的工作分支，已取消本次撤销。请手动确认分支后再重试。"
+                    ),
+                ));
+            }
+        }
         undo_switch_head(canonical_path, &entry.prev_head_ref, &entry.prev_head_oid)?;
     }
 
@@ -793,6 +849,12 @@ pub(crate) fn find_conflict_commits_inner(
     )?;
     let merge_base = String::from_utf8_lossy(&mb_out.stdout).trim().to_string();
     if mb_out.code != 0 || merge_base.len() != 40 {
+        if mb_out.code != 1 {
+            return Err(OpsError::git(format!(
+                "查询共同祖先 (merge-base) 失败 (exit {})：{}",
+                mb_out.code, mb_out.stderr
+            )));
+        }
         return Err(OpsError::git(
             "两个分支没有共同祖先 (merge-base)，无法定位分叉后的冲突来源提交。",
         ));
@@ -818,6 +880,7 @@ pub(crate) fn find_conflict_commits_inner(
 
     let rev_list = |tip_sha: &str| -> Result<Vec<String>, OpsError> {
         let mut args: Vec<String> = vec![
+            "--literal-pathspecs".into(),
             "rev-list".into(),
             "-n".into(),
             "5000".into(),
@@ -1167,10 +1230,53 @@ pub(crate) mod tests {
         assert_eq!(dash.source_shas, vec![dev_tip]);
         assert!(dash.target_shas.is_empty(), "main 侧未改过 -dash.txt");
 
+        // P2-1 回归：通配符/字符类文件名必须按字面匹配，不得误归因到匹配文件名的提交。
+        // 两文件都先建在共同基点 main 上，再从基点拉 lit-a 分支只改 a1.txt（保证 mb..lit-a 区间仅含该提交）。
+        git_ok(&tr.path, &["checkout", "-q", "main"]);
+        for f in ["a[1].txt", "a1.txt"] {
+            fs::write(tr.path.join(f), "init\n").unwrap();
+            git_ok(&tr.path, &["add", "--", f]);
+        }
+        git_ok(&tr.path, &["commit", "-qm", "add literal test files"]);
+        git_ok(&tr.path, &["checkout", "-qb", "lit-a"]);
+        fs::write(tr.path.join("a1.txt"), "lit-a-only-a1\n").unwrap();
+        git_ok(&tr.path, &["commit", "-qam", "modify only a1.txt"]);
+        let lit_a_sha = git_ok(&tr.path, &["rev-parse", "HEAD"]);
+        let literal = find_conflict_commits_inner(&p, "main", "lit-a", &["a[1].txt".to_string()]).unwrap();
+        assert!(literal.source_shas.is_empty(), "lit-a 未改过 a[1].txt，sourceShas 应为空: {:?}", literal.source_shas);
+        let literal_a1 = find_conflict_commits_inner(&p, "main", "lit-a", &["a1.txt".to_string()]).unwrap();
+        assert_eq!(literal_a1.source_shas, vec![lit_a_sha]);
+        git_ok(&tr.path, &["checkout", "-q", "main"]);
+
         // 超过 200 个文件时截断且不报错
         let many: Vec<String> = (0..260).map(|i| format!("nonexist-{i}.txt")).collect();
         let capped = find_conflict_commits_inner(&p, "main", "dev", &many).unwrap();
         assert!(capped.source_shas.is_empty());
+    }
+
+    #[test]
+    fn undo_switch_rejects_external_head_drift() {
+        let tr = make_temp_repo("undo-drift");
+        let p = tr.path.to_string_lossy().to_string();
+        let st = AppState::default();
+
+        // 本工具 main -> dev
+        switch_branch_inner(&st, &p, "dev", false).unwrap();
+        assert_eq!(git_ok(&tr.path, &["rev-parse", "--abbrev-ref", "HEAD"]), "dev");
+
+        // 外部终端切回 main 并新建/切到外部新分支 other-branch
+        git_ok(&tr.path, &["checkout", "-qb", "other-branch"]);
+        assert_eq!(git_ok(&tr.path, &["rev-parse", "--abbrev-ref", "HEAD"]), "other-branch");
+
+        let err = undo_last_inner(&st, &p).unwrap_err();
+        assert_eq!(err.code, "HEAD_DRIFTED", "外部切分支后 Undo 必须拒绝并返回 HEAD_DRIFTED: {err:?}");
+        assert_eq!(git_ok(&tr.path, &["rev-parse", "--abbrev-ref", "HEAD"]), "other-branch", "不得切走用户外部切出的分支");
+        assert!(err.message.contains("other-branch") && err.message.contains("dev"));
+
+        // 用户手动切回 dev（预期的切换后分支）后，Undo 可正常执行
+        git_ok(&tr.path, &["switch", "dev"]);
+        let info = undo_last_inner(&st, &p).unwrap();
+        assert_eq!(info.head_branch.as_deref(), Some("main"));
     }
 
     #[test]

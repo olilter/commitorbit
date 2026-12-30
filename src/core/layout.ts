@@ -51,6 +51,8 @@ export interface LayoutState {
   childEdges: number[][]
   parentEdges: Map<string, number[]>
   lanes: (LaneSlot | null)[]
+  /** 期望父 SHA → 正在等待它的泳道下标集合（避免每次 O(lanes) 线性扫描） */
+  laneIndex: Map<string, Set<number>>
   maxLane: number
   colorSeq: number
   colGap: number
@@ -68,6 +70,9 @@ export function createLayoutState(
 ): LayoutState {
   const isOrbit = orientation === 'orbit'
   const def = refs.find(r => r.kind === 'branch' && r.name === defaultBranch)
+  const lanes: (LaneSlot | null)[] = def ? [{ sha: def.sha, colorIdx: 0 }] : []
+  const laneIndex = new Map<string, Set<number>>()
+  if (def) laneIndex.set(def.sha, new Set([0]))
   return {
     count: 0,
     orientation,
@@ -76,13 +81,37 @@ export function createLayoutState(
     bySha: new Map(),
     childEdges: [],
     parentEdges: new Map(),
-    lanes: def ? [{ sha: def.sha, colorIdx: 0 }] : [],
+    lanes,
+    laneIndex,
     maxLane: 0,
     colorSeq: 1,
     colGap: isOrbit ? ORBIT_SPACING.colGap : COMPACT_SPACING.laneGap,
     laneGap: isOrbit ? ORBIT_SPACING.laneGap : COMPACT_SPACING.rowGap,
     mainLane: 0
   }
+}
+
+function setLaneSlot(state: LayoutState, l: number, slot: LaneSlot | null): void {
+  const prev = state.lanes[l]
+  if (prev && prev.sha !== slot?.sha) {
+    const s = state.laneIndex.get(prev.sha)
+    if (s) {
+      s.delete(l)
+      if (s.size === 0) state.laneIndex.delete(prev.sha)
+    }
+  }
+  state.lanes[l] = slot
+  if (slot && (!prev || prev.sha !== slot.sha)) {
+    let s = state.laneIndex.get(slot.sha)
+    if (!s) { s = new Set(); state.laneIndex.set(slot.sha, s) }
+    s.add(l)
+  }
+}
+
+function lanesExpectingSha(state: LayoutState, sha: string): number[] {
+  const set = state.laneIndex.get(sha)
+  if (!set || set.size === 0) return []
+  return Array.from(set).sort((a, b) => a - b)
 }
 
 function pickFreeLane(lanes: (LaneSlot | null)[], near: number): number {
@@ -174,10 +203,8 @@ export function appendLayout(
         virtual: c.virtual
       }
       for (const ps of c.parents) {
-        let targetLane = lane
-        for (let l = 0; l < lanes.length; l++) {
-          if (lanes[l] && lanes[l]!.sha === ps) { targetLane = l; break }
-        }
+        const ls = lanesExpectingSha(state, ps)
+        const targetLane = ls.length ? ls[0] : lane
         const ei = state.edges.length
         state.edges.push({
           childIndex: i,
@@ -198,11 +225,8 @@ export function appendLayout(
     state.bySha.set(c.sha, i)
     consumeHint(c.sha)
 
-    // 找到所有期望此提交的泳道：第一条作为主泳道，其余在汇合处释放
-    const matching: number[] = []
-    for (let l = 0; l < lanes.length; l++) {
-      if (lanes[l] && lanes[l]!.sha === c.sha) matching.push(l)
-    }
+    // 找到所有期望此提交的泳道：第一条作为主泳道，其余在汇合处释放（O(1) 索引查找）
+    const matching = lanesExpectingSha(state, c.sha)
 
     const hint = hints?.get(c.sha)
     let lane: number
@@ -211,16 +235,23 @@ export function appendLayout(
       lane = hint && matching.includes(hint.lane) ? hint.lane : matching[0]
       colorIdx = hint ? hint.colorIdx : lanes[lane]!.colorIdx
       for (let m = 0; m < matching.length; m++) {
-        if (matching[m] !== lane) lanes[matching[m]] = null
+        if (matching[m] !== lane) setLaneSlot(state, matching[m], null)
       }
     } else if (hint && matching.length === 0) {
-      lane = hint.lane
-      colorIdx = hint.colorIdx
-      lanes[lane] = { sha: c.sha, colorIdx }
+      // 占用保护：hint 指定泳道当前若已被其他期望提交占用，不盲目覆盖，改挑附近空闲泳道
+      const curSlot = lanes[hint.lane]
+      if (curSlot && curSlot.sha !== c.sha) {
+        lane = pickFreeForNew(hint.lane)
+        colorIdx = lane === state.mainLane ? 0 : hint.colorIdx
+      } else {
+        lane = hint.lane
+        colorIdx = hint.colorIdx
+      }
+      setLaneSlot(state, lane, { sha: c.sha, colorIdx })
     } else {
       lane = pickFreeForNew(1)
       colorIdx = lane === state.mainLane ? 0 : state.colorSeq++ % PALETTE.length
-      lanes[lane] = { sha: c.sha, colorIdx }
+      setLaneSlot(state, lane, { sha: c.sha, colorIdx })
     }
 
     if (lane > state.maxLane) state.maxLane = lane
@@ -252,23 +283,22 @@ export function appendLayout(
 
     const parents = c.parents
     if (parents.length === 0) {
-      lanes[lane] = null
+      setLaneSlot(state, lane, null)
     } else {
       // 第一父沿当前泳道继续
-      lanes[lane] = { sha: parents[0], colorIdx }
+      setLaneSlot(state, lane, { sha: parents[0], colorIdx })
       for (let p = 0; p < parents.length; p++) {
         const ps = parents[p]
         let targetLane = -1
         if (p > 0) {
-          for (let l = 0; l < lanes.length; l++) {
-            if (lanes[l] && lanes[l]!.sha === ps) { targetLane = l; break }
-          }
+          const ls = lanesExpectingSha(state, ps)
+          if (ls.length) targetLane = ls[0]
         }
         if (targetLane === -1 && p === 0) targetLane = lane
         else if (targetLane === -1) {
           targetLane = pickFreeLane(lanes, lane + p)
           const nextColor = colorIdx
-          lanes[targetLane] = { sha: ps, colorIdx: nextColor }
+          setLaneSlot(state, targetLane, { sha: ps, colorIdx: nextColor })
         }
         if (targetLane > state.maxLane) state.maxLane = targetLane
         const edgeColor = p === 0 ? colorIdx : (lanes[targetLane]?.colorIdx ?? colorIdx)

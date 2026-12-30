@@ -91,6 +91,8 @@ pub struct RefreshResult {
     pub head_page: GraphPage,
     pub total_count: usize,
     pub history_rewritten: bool,
+    /// 单次刷新新增提交超过上限（2000）被截断时为 true，剩余提交可继续翻页加载
+    pub added_truncated: bool,
 }
 
 #[derive(Clone)]
@@ -164,9 +166,27 @@ fn clean_path_str(p: &Path) -> String {
         .to_string()
 }
 
+/// linked worktree 的 `.git/worktrees/<name>` 内含 `commondir` 指针文件，stash reflog 与共享 refs 在公共 git dir。
+fn resolve_common_git_dir(git_dir: &str) -> PathBuf {
+    let base = PathBuf::from(git_dir);
+    if let Ok(cd) = std::fs::read_to_string(base.join("commondir")) {
+        let raw = cd.trim();
+        if !raw.is_empty() {
+            let p = PathBuf::from(raw);
+            let resolved = if p.is_absolute() { p } else { base.join(p) };
+            if let Ok(canon) = std::fs::canonicalize(&resolved) {
+                return PathBuf::from(clean_path_str(&canon));
+            }
+            return resolved;
+        }
+    }
+    base
+}
+
 fn collect_stashes(repo: &gix::Repository, git_dir: &str) -> Vec<StashInfo> {
     let mut out = Vec::new();
-    let log_path = PathBuf::from(git_dir).join("logs").join("refs").join("stash");
+    let common_dir = resolve_common_git_dir(git_dir);
+    let log_path = common_dir.join("logs").join("refs").join("stash");
     let Ok(content) = std::fs::read_to_string(log_path) else {
         return out;
     };
@@ -356,8 +376,9 @@ pub async fn open_repository<R: tauri::Runtime>(
     .await
     .map_err(|e| format!("后台任务失败: {e}"))??;
 
-    // 非致命：即使监听失败也不影响打开仓库（仍可手动刷新）
-    if let Err(e) = watcher::ensure_watching(&app, &state.watchers, &canonical, &git_dir, &canonical) {
+    // 非致命：即使监听失败也不影响打开仓库（仍可手动刷新）；监听公共 git dir 以覆盖 linked worktree 共享 refs
+    let watch_root = clean_path_str(&resolve_common_git_dir(&git_dir));
+    if let Err(e) = watcher::ensure_watching(&app, &state.watchers, &canonical, &watch_root, &canonical) {
         eprintln!("git dir watch unavailable: {e}");
     }
 
@@ -370,16 +391,24 @@ fn build_page(
     limit: usize,
     session: &RepoSession,
 ) -> Result<GraphPage, String> {
-    let total = session.order.len();
-    let end = (offset + limit).min(total);
-    let slice: &[CachedCommit] = if offset >= total { &[] } else { &session.order[offset..end] };
-    let commits = decode_commits(repo_path, slice)?;
-    let has_more = end < total;
+    let (slice, end, has_more) = page_slice_from_order(&session.order, offset, limit);
+    let commits = decode_commits(repo_path, &slice)?;
     Ok(GraphPage {
         commits,
         next_cursor: if has_more { Some(end.to_string()) } else { None },
         has_more,
     })
+}
+
+fn page_slice_from_order(
+    order: &[CachedCommit],
+    offset: usize,
+    limit: usize,
+) -> (Vec<CachedCommit>, usize, bool) {
+    let total = order.len();
+    let end = offset.saturating_add(limit).min(total);
+    let slice: Vec<CachedCommit> = if offset >= total { Vec::new() } else { order[offset..end].to_vec() };
+    (slice, end, end < total)
 }
 
 fn decode_commits(repo_path: &str, slice: &[CachedCommit]) -> Result<Vec<CompactCommit>, String> {
@@ -415,6 +444,33 @@ fn decode_commits(repo_path: &str, slice: &[CachedCommit]) -> Result<Vec<Compact
     Ok(commits)
 }
 
+fn get_graph_page_inner(
+    canonical: &str,
+    cursor: Option<&str>,
+    limit: Option<usize>,
+    sessions: &Arc<Mutex<SessionMap>>,
+) -> Result<GraphPage, String> {
+    ensure_session_in(canonical, sessions)?;
+    let offset = match cursor.map(str::trim).filter(|s| !s.is_empty()) {
+        None => 0,
+        Some(s) => s.parse::<usize>().map_err(|_| format!("非法的分页游标 cursor: '{s}'"))?,
+    };
+    let limit = limit.unwrap_or(400).clamp(1, 2000);
+
+    // 锁内只克隆分页所需的轻量骨架切片，释放锁后再解码提交详情，避免并发请求串行解码
+    let (slice, end, has_more) = {
+        let map = sessions.lock().map_err(|_| "内部锁错误")?;
+        let session = map.get(canonical).ok_or("仓库会话不存在，请先 open_repository")?;
+        page_slice_from_order(&session.order, offset, limit)
+    };
+    let commits = decode_commits(canonical, &slice)?;
+    Ok(GraphPage {
+        commits,
+        next_cursor: if has_more { Some(end.to_string()) } else { None },
+        has_more,
+    })
+}
+
 #[tauri::command]
 pub async fn get_graph_page(
     path: String,
@@ -422,17 +478,17 @@ pub async fn get_graph_page(
     limit: Option<usize>,
     state: State<'_, AppState>,
 ) -> Result<GraphPage, String> {
+    let canonical = AppState::canonical_key(&path)?;
     let sessions = state.sessions.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        ensure_session_in(&path, &sessions)?;
-        let map = sessions.lock().map_err(|_| "内部锁错误")?;
-        let session = map.get(&path).ok_or("仓库会话不存在，请先 open_repository")?;
-        let offset = cursor.and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
-        build_page(&path, offset, limit.unwrap_or(400), session)
+        get_graph_page_inner(&canonical, cursor.as_deref(), limit, &sessions)
     })
     .await
     .map_err(|e| format!("后台任务失败: {e}"))?
 }
+
+const MAX_REFRESH_ADDED: usize = 2000;
+const MAX_LOADED_SHAS_FOR_REWRITE: usize = 50_000;
 
 #[tauri::command]
 pub async fn refresh_repository<R: tauri::Runtime>(
@@ -447,34 +503,50 @@ pub async fn refresh_repository<R: tauri::Runtime>(
     let canonical_clone = canonical.clone();
     let (result, git_dir) = tauri::async_runtime::spawn_blocking(move || {
         let new_session = open_and_load(&canonical_clone)?;
-        let mut map = sessions_arc.lock().map_err(|_| "内部锁错误")?;
         let loaded = loaded_shas.unwrap_or_default();
 
-        let mut added_cached: Vec<CachedCommit> = Vec::new();
-        let history_rewritten;
-        {
+        let (mut added_cached, history_rewritten) = {
+            let map = sessions_arc.lock().map_err(|_| "内部锁错误")?;
             if let Some(old) = map.get(&canonical_clone) {
                 let old_set: HashSet<&str> = old.order.iter().map(|c| c.sha.as_str()).collect();
+                let mut added = Vec::new();
                 for c in &new_session.order {
                     if !old_set.contains(c.sha.as_str()) {
-                        added_cached.push(c.clone());
+                        added.push(c.clone());
                     }
                 }
+                let new_set: HashSet<&str> = new_session.order.iter().map(|c| c.sha.as_str()).collect();
+                let rewritten = loaded.iter().any(|s| !new_set.contains(s.as_str()));
+                (added, rewritten)
             } else {
-                added_cached = new_session.order.clone();
+                let all = new_session.order.clone();
+                (all, false)
             }
-            let new_set: HashSet<&str> = new_session.order.iter().map(|c| c.sha.as_str()).collect();
-            history_rewritten = loaded.iter().any(|s| !new_set.contains(s.as_str()));
+        };
+
+        // 新分支/批量 fetch 一次带入大量提交时限制单次返回条数，其余由前端分页拉取
+        let added_truncated = added_cached.len() > MAX_REFRESH_ADDED;
+        if added_truncated {
+            added_cached.truncate(MAX_REFRESH_ADDED);
         }
 
+        // 锁外解码新增提交与首屏历史切片，不在持有 sessions Mutex 时执行 gix 解码
         let added = decode_commits(&canonical_clone, &added_cached)?;
-        let head_limit = loaded.len().clamp(400, 2000);
+        let head_limit = if history_rewritten {
+            // 历史改写恢复已加载数量的历史切片（不封顶 2000，避免把已加载几万条静默裁成 2000）
+            loaded.len().min(MAX_LOADED_SHAS_FOR_REWRITE).max(400)
+        } else {
+            loaded.len().min(MAX_REFRESH_ADDED).max(400)
+        };
         let head_page = build_page(&canonical_clone, 0, head_limit, &new_session)?;
         let total_count = new_session.order.len();
         let info = new_session.info.clone();
         let git_dir = info.git_dir.clone();
 
-        map.insert(canonical_clone.clone(), new_session);
+        {
+            let mut map = sessions_arc.lock().map_err(|_| "内部锁错误")?;
+            map.insert(canonical_clone.clone(), new_session);
+        }
         Ok::<_, String>((
             RefreshResult {
                 info,
@@ -482,6 +554,7 @@ pub async fn refresh_repository<R: tauri::Runtime>(
                 head_page,
                 total_count,
                 history_rewritten,
+                added_truncated,
             },
             git_dir,
         ))
@@ -489,7 +562,8 @@ pub async fn refresh_repository<R: tauri::Runtime>(
     .await
     .map_err(|e| format!("后台任务失败: {e}"))??;
 
-    let _ = watcher::ensure_watching(&app, &state.watchers, &canonical, &git_dir, &canonical);
+    let watch_root = clean_path_str(&resolve_common_git_dir(&git_dir));
+    let _ = watcher::ensure_watching(&app, &state.watchers, &canonical, &watch_root, &canonical);
     Ok(result)
 }
 
@@ -499,10 +573,11 @@ pub async fn get_commit_detail(
     sha: String,
     state: State<'_, AppState>,
 ) -> Result<CommitDetail, String> {
+    let canonical = AppState::canonical_key(&path)?;
     let sessions = state.sessions.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        ensure_session_in(&path, &sessions)?;
-        get_commit_detail_inner(&path, &sha)
+        ensure_session_in(&canonical, &sessions)?;
+        get_commit_detail_inner(&canonical, &sha)
     })
     .await
     .map_err(|e| format!("后台任务失败: {e}"))?
@@ -581,17 +656,27 @@ fn get_commit_detail_inner(path: &str, sha: &str) -> Result<CommitDetail, String
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::Path;
+    use crate::ops::tests::{git_ok, make_temp_repo};
+    use std::fs;
+    use std::process::Command;
 
     #[test]
-    fn topo_order_pagination_and_detail_on_local_repo() {
-        let repo_path = r"E:\IDEA\codehub";
-        if !Path::new(repo_path).exists() {
-            eprintln!("skip: test repo not present");
-            return;
+    fn topo_order_pagination_and_detail_on_self_contained_repo() {
+        // 自包含临时仓库（不依赖本机固定绝对路径，也不对 E:\IDEA\codehub 做任何读取以外的假设）
+        let tr = make_temp_repo("graph-topo");
+        // 追加 12 个分叉提交 + 1 次合并，制造真实分叉与 merge 父子边
+        for i in 0..8 {
+            let f = format!("f{i}.txt");
+            fs::write(tr.path.join(&f), format!("v{i}\n")).unwrap();
+            git_ok(&tr.path, &["add", &f]);
+            git_ok(&tr.path, &["commit", "-qm", &format!("main commit {i}")]);
         }
-        let session = open_and_load(repo_path).expect("open codehub repo");
-        assert!(!session.order.is_empty(), "graph must have commits");
+        git_ok(&tr.path, &["checkout", "-q", "dev"]);
+        git_ok(&tr.path, &["merge", "--no-ff", "-q", "-m", "merge main into dev", "main"]);
+
+        let repo_path = tr.path.to_string_lossy().to_string();
+        let session = open_and_load(&repo_path).expect("open temp repo");
+        assert!(session.order.len() >= 11, "graph must have >=11 commits, got {}", session.order.len());
         assert!(session.info.refs.iter().any(|r| r.kind == "branch"), "branches found");
 
         // 严格拓扑校验：每个提交的父节点下标必须大于它自身下标
@@ -608,14 +693,14 @@ mod tests {
                 }
             }
         }
-        assert!(checked_edges > 0);
+        assert!(checked_edges >= 10, "应检查到足够多的真实父子边，实际 {checked_edges}");
 
-        // 分页游标无重叠、连续（按仓库实际大小取页大小）
-        let page_size = 5usize.min(session.order.len().max(1));
-        let p1 = build_page(repo_path, 0, page_size, &session).unwrap();
-        let p2 = build_page(repo_path, page_size, page_size, &session).unwrap();
+        // 分页游标无重叠、连续
+        let page_size = 5usize;
+        let p1 = build_page(&repo_path, 0, page_size, &session).unwrap();
+        let p2 = build_page(&repo_path, page_size, page_size, &session).unwrap();
         assert_eq!(p1.commits.len(), page_size);
-        assert!(p2.commits.len() <= page_size);
+        assert!(p2.commits.len() == page_size);
         let set1: HashSet<_> = p1.commits.iter().map(|c| c.sha.clone()).collect();
         for c in &p2.commits {
             assert!(!set1.contains(&c.sha), "page overlap on {}", c.sha);
@@ -624,41 +709,72 @@ mod tests {
 
         // 详情读取 + 真实增删行数
         let first_sha = session.order[0].sha.clone();
-        let detail = get_commit_detail_inner(repo_path, &first_sha);
+        let detail = get_commit_detail_inner(&repo_path, &first_sha);
         assert!(detail.is_ok(), "detail ok: {:?}", detail.err());
         let d = detail.unwrap();
         assert_eq!(d.sha, first_sha);
         assert!(!d.message.is_empty());
-        println!("commits total: {}, refs: {}, files in HEAD commit: {}", session.order.len(), session.info.refs.len(), d.files.len());
+        assert!(!d.files.is_empty() && (d.files.iter().any(|f| f.additions > 0 || f.deletions > 0)), "merge commit detail 文件列表可读");
     }
 
     #[test]
     fn stash_refs_and_virtual_sha_are_isolated_from_main_topo() {
-        let path = r"E:\commitorbit";
-        if !Path::new(path).exists() {
-            return;
-        }
-        let session = open_and_load(path).unwrap();
+        let tr = make_temp_repo("graph-stash-iso");
+        // 明确创建 stash，杜绝无 stash 时零迭代假绿
+        fs::write(tr.path.join("shared.txt"), "stashed change\nkeep\n").unwrap();
+        git_ok(&tr.path, &["stash", "push", "-m", "test stash for isolation"]);
+
+        let path = tr.path.to_string_lossy().to_string();
+        let session = open_and_load(&path).unwrap();
+        assert!(!session.info.stashes.is_empty(), "自建仓已创建 stash，必须枚举到 stash（防假绿）");
+        let stash_oids: HashSet<&str> = session.info.stashes.iter().map(|s| s.oid.as_str()).collect();
+        assert!(session.info.refs.iter().any(|r| r.kind == "stash" && r.full_name == "refs/stash"));
         for r in session.info.refs.iter().filter(|r| r.kind == "stash") {
             assert_eq!(r.full_name, "refs/stash");
+            assert!(stash_oids.contains(r.sha.as_str()), "stash ref 指向 stash oid");
         }
         for st in &session.info.stashes {
             assert!(st.virtual_sha.starts_with("STASH-"));
             assert_ne!(st.virtual_sha, st.oid);
+            assert!(!session.order.iter().any(|c| c.sha == st.oid), "stash 内部提交不得进入主拓扑 order");
         }
     }
 
     #[test]
+    fn graph_page_rejects_bad_cursor_and_survives_max_limit() {
+        let tr = make_temp_repo("graph-page-limits");
+        let canonical = AppState::canonical_key(&tr.path.to_string_lossy()).unwrap();
+        let sessions: Arc<Mutex<SessionMap>> = Arc::new(Mutex::new(HashMap::new()));
+
+        // 非数字 cursor 返回明确参数错误而非静默回第 0 页
+        let bad = get_graph_page_inner(&canonical, Some("abc"), Some(100), &sessions);
+        assert!(bad.is_err() && bad.unwrap_err().contains("非法的分页游标"));
+
+        // limit = usize::MAX 不触发 offset+limit 溢出 panic，且被 clamp 到安全页大小
+        let big = get_graph_page_inner(&canonical, Some("1"), Some(usize::MAX), &sessions).unwrap();
+        assert!(big.commits.len() <= 2000);
+    }
+
+    #[test]
     fn stash_reflog_enumeration_and_refresh_delta_on_temp_repo() {
-        use std::fs;
-        use std::process::Command;
         use std::time::{SystemTime, UNIX_EPOCH};
 
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
         let dir = std::env::temp_dir().join(format!("co-graph-test-{}-{nanos}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let run_git = |args: &[&str]| {
-            let out = Command::new("git").current_dir(&dir).args(args).output().unwrap();
+            let mut cmd = Command::new("git");
+            cmd.current_dir(&dir)
+                .args(args)
+                .env("LC_ALL", "C")
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .stdin(std::process::Stdio::null());
+            #[cfg(target_os = "windows")]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x0800_0000);
+            }
+            let out = cmd.output().unwrap();
             assert!(out.status.success(), "git {:?}: {}", args, String::from_utf8_lossy(&out.stderr));
             out
         };

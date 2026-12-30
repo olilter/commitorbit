@@ -57,3 +57,12 @@ if (violations !== 0 || moved !== 0) {
   console.error('LAYOUT INVARIANT FAILED')
   process.exit(1)
 }
+
+// 宽松性能回归护栏：基线约 layoutMs≈200ms / append50kMs≈335ms，
+// 阈值留出 6~9 倍余量以容忍桌面机器负载抖动，专防 O(N²) 级算法退化。
+const LAYOUT_BUDGET_MS = 2000
+const APPEND_BUDGET_MS = 3000
+if (tLayout > LAYOUT_BUDGET_MS || tAppend > APPEND_BUDGET_MS) {
+  console.error(`PERF REGRESSION FAILED: layoutMs=${tLayout.toFixed(1)} (budget ${LAYOUT_BUDGET_MS}), append50kMs=${tAppend.toFixed(1)} (budget ${APPEND_BUDGET_MS})`)
+  process.exit(1)
+}

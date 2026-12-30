@@ -52,30 +52,35 @@
 # 桌面热更新开发（推荐，能调真实 Rust IPC；Vite dev 端口固定 5178）
 npm run tauri dev
 
-# 打包内嵌前端 dist 的免服务单文件 Debug EXE（双击即跑，无需起 Vite）
-npm run exe:debug
-# 产物：E:\commitorbit\src-tauri\target\debug\commitorbit.exe（约 22MB）
+# 打包内嵌前端 dist 的免服务单文件 EXE（双击即跑，无需起 Vite）
+# 日常大仓压测与分发请用 Release EXE（Debug 未优化 gix 遍历 10 万提交打开约 5.65s / 无变化刷新约 7.58s，Release 约 0.48s / 0.50s）
+npm run exe:release
+# 产物：E:\commitorbit\src-tauri\target\release\commitorbit.exe
+npm run exe:debug   # 快速调试包（约 23MB）：E:\commitorbit\src-tauri\target\debug\commitorbit.exe
 
 # 前端类型检查 + 生产构建
 npm run build
 
-# 10 万布局耗时 / 严格拓扑 / 追加 5 万老节点零位移验证（纯 Node，不需 Rust）
+# 10 万布局耗时（带性能回归阈值）/ 严格拓扑 / 追加 5 万老节点零位移验证（纯 Node，不需 Rust）
 npm run test:layout
 
 # M2 前插合并拓扑 / 虚拟节点 / 镜头补偿零位移 / laneHints / Diff hunk 解析（纯 Node）
 npm run test:m2
 
-# M4-B 冲突行号区间重叠纯函数测试（相交/纯插入/紧邻/传递簇合并去重等，纯 Node）
+# M4-B 冲突行号区间重叠纯函数测试（含 20 万行栈安全、密集交错性能护栏与降级预算，共 11 用例）
 npm run test:m4
 
-# Rust 单元测试（先加 PATH）
+# Store 级回归（esbuild 打包真实 Pinia store + Mock IPC，验证过期 Diff 丢弃与游标偏移/空页续拉）
+npm run test:regression
+
+# Rust 单元测试（先加 PATH；必须串行，不与其它 cargo 命令并发）
 $env:Path = "$env:USERPROFILE\.cargo\bin;$env:Path"; cd src-tauri; cargo test --lib -- --nocapture
 ```
 
 **修改完成后的最低验收标准**：
 1. `npm run build` 通过（内含 `vue-tsc --noEmit`）。
-2. `npm run test:layout`、`npm run test:m2`、`npm run test:m4` 通过（M4 验收实测：10 万布局约 186ms，拓扑违例 0，追加 5 万老节点位移 0；gzip 后 JS 约 67.8KB）。
-3. 涉及 Rust 改动时：`cargo test --lib` 通过（M4 完成后共 **13 项测试**，含 M3 ops/Undo CAS、M4 分叉归因与单文件行级 diff 临时仓库测试、mock IPC 与真实文件监听事件测试；cargo 同时只能跑一个，共用 `target` 目录锁，不要并发跑多个 cargo 命令）。
+2. `npm run test:layout`、`npm run test:m2`、`npm run test:m4`、`npm run test:regression` 通过（加固后实测：10 万布局约 200~230ms，拓扑违例 0，追加 5 万老节点位移 0；`bench-layout.mjs` 设有 2000ms / 3000ms 防退化阈值；gzip 后 JS 约 71.8KB，Worker 分包约 11.2KB）。
+3. 涉及 Rust 改动时：`cargo test --lib` 通过（加固后共 **18 项测试**，全部在 `std::env::temp_dir()` 自建仓，不依赖 `E:\IDEA\codehub` 等固定路径；cargo 同时只能跑一个，共用 `target` 目录锁，不要并发跑多个 cargo 命令）。
 
 ---
 
@@ -107,10 +112,11 @@ E:\commitorbit\
 │   ├── gen-icon.mjs           # 纯 Node zlib 生成图标（改图标跑 npm run icons，勿用 PowerShell Add-Type）
 │   ├── bench-layout.mjs       # 10 万布局性能与不变量测试脚本（npm run test:layout）
 │   ├── test-m2.mjs            # M2 前插合并/泳道保持/镜头补偿/Diff 解析测试（npm run test:m2）
-│   └── test-m4.mjs            # M4-B 行号区间重叠纯函数测试（npm run test:m4）
+│   ├── test-m4.mjs            # M4-B 行号区间重叠纯函数测试（npm run test:m4）
+│   └── test-regression.mjs    # Store 级过期 Diff / 游标偏移 / 空页续拉回归测试（npm run test:regression）
 ├── src-tauri/
 │   ├── Cargo.toml             # crate-type 含 staticlib/cdylib/rlib，lib 名 commitorbit_lib
-│   ├── tauri.conf.json        # devUrl http://localhost:5178，csp: null
+│   ├── tauri.conf.json        # devUrl http://localhost:5178，已开启最小 CSP 与 devCsp（worker-src 'self' blob:）
 │   ├── capabilities/default.json # 当前权限：core:default、core:window:default、dialog:allow-open
 │   └── src/
 │       ├── main.rs            # 调 commitorbit_lib::run()
@@ -125,12 +131,14 @@ E:\commitorbit\
     ├── main.ts / App.vue / styles.css / env.d.ts
     ├── core/
     │   ├── types.ts           # 与 Rust 对应的 TS 接口（camelCase）+ RelationLink / DiffResult 等
-    │   ├── layout.ts          # 泳道布局引擎（appendLayout 支持 virtual 节点与可选 laneHints）
+    │   ├── layout.ts          # 泳道布局引擎（appendLayout 支持 virtual 节点、laneHints 与 laneIndex 索引）
     │   ├── refresh.ts         # WORKTREE_SHA、虚拟提交合成、composeDisplayCommits、buildLaneHints 等纯函数
     │   ├── diff.ts            # parseUnifiedHunks 纯函数解析 hunk / 双行号
-    │   ├── conflict.ts        # M4-B 纯函数 extractEditGroups + analyzeConflictOverlap（行号区间重叠与中文模板）
+    │   ├── conflict.ts        # M4-B 纯函数 extractEditGroups + analyzeConflictOverlap（包络扫描线+预算降级）
     │   ├── viewport.ts        # 相机/屏幕世界坐标换算、可见候选区间、视口裁剪
     │   └── benchmark.ts       # 确定性 10 万模拟星轨数据生成器
+    ├── workers/
+    │   └── conflict.worker.ts # M4-B 行级归因 Web Worker（store 带 8s 超时与取消降级）
     ├── render/
     │   └── GraphRenderer.ts   # 三层 Canvas 渲染器 + 徽章命中测试与 .orb-link-tip 浮层
     ├── services/git.ts        # Tauri invoke + listen('repo-changed') 封装 + isTauriRuntime()
@@ -153,13 +161,13 @@ E:\commitorbit\
 | `open_repository` | `{ path }` | `Promise<[RepoInfo, GraphPage]>` | **Rust 元组序列化成数组 `[info, page]`**；首屏 400 条；规范化路径并缓存会话，同时自动启动该仓库 `.git` 监听 |
 | `get_graph_page` | `{ path, cursor, limit }` | `Promise<GraphPage>` | `cursor` 为 offset 字符串；前端翻页只调 `appendLayout` 追加真实新切片 |
 | `get_commit_detail` | `{ path, sha }` | `Promise<CommitDetail>` | 元信息 + 第一父 tree diff 文件列表 + 真实增删行数 |
-| `refresh_repository` | `{ path, loadedShas }` | `Promise<RefreshResult>` | 后台重算会话，返回 `{ info, added, headPage, totalCount, historyRewritten }`；`loadedShas` 只传**非虚拟**真实 SHA（上限取前 2 万个） |
+| `refresh_repository` | `{ path, loadedShas }` | `Promise<RefreshResult>` | 后台重算会话，返回 `{ info, added, headPage, totalCount, historyRewritten, addedTruncated }`；`loadedShas` 只传**非虚拟**真实 SHA（≤5 万全传，超出取头 2.5 万+尾 2.5 万）；`added` 后端上限 2000（超出 `addedTruncated: true`） |
 | `get_commit_diff` | `{ path, sha }` | `Promise<DiffResult>` | 单提交相对第一父（初始提交对空树）的行级 diff |
 | `compare_commits` | `{ path, base, head, threeDot }` | `Promise<DiffResult>` | `threeDot: true` 时先算 merge-base 再 diff 到 head，返回 `mergeBase` |
 | `get_worktree_overview` | `{ path }` | `Promise<WorktreeOverview>` | `git status --porcelain=v1 -z --untracked-files=normal`（不递归未跟踪大目录）：`{ hasChanges, staged, unstaged, untracked, untrackedPaths }` |
 | `get_worktree_diff` | `{ path, scope }` | `Promise<DiffResult>` | `scope: 'all' \| 'unstaged' \| 'staged'`（分别对应 diff HEAD、diff、diff --cached） |
 | `get_stash_diff` | `{ path, sha }` | `Promise<DiffResult>` | `sha` 传真实 stash commit OID（或 `stash@{0}`），对第一父 diff |
-| `preview_merge` | `{ path, target, source }` | `Promise<MergePreview>` | 把 source 合入 target 的内存演练（不取反！target=ours/合入目标）；返回 `{ clean, alreadyUpToDate, conflictCount, conflictFiles(前200), sourceSha, targetSha, mergeBase }` |
+| `preview_merge` | `{ path, target, source }` | `Promise<MergePreview>` | 把 source 合入 target 的内存演练（不取反！target=ours/合入目标）；返回 `{ clean, alreadyUpToDate, conflictCount, conflictFiles(前200), truncated, sourceSha, targetSha, mergeBase }`（`truncated=true` 表示超 4MiB 截断，`clean` 强制 false） |
 | `stop_repository_watch` | `{}` | `Promise<void>` | 停止并清空当前 Rust 监听器（切回压测模式时调用） |
 | `create_branch` | `{ path, name, startPoint?, checkout }` | `Promise<RepoInfo>` | `git branch` / `git switch -c`；`startPoint` 解析为 commit SHA；错误为结构化 `OpsError`（含 `WORKTREE_DIRTY_CONFLICT`） |
 | `switch_branch` | `{ path, name, detach? }` | `Promise<RepoInfo>` | 本地分支 `git switch`；`detach=true` 走 `git switch --detach <commitSha>` |
@@ -258,6 +266,13 @@ E:\commitorbit\
     - **共享跳转类型放 `src/core/types.ts`**：`<script setup>` 中不要写 `export interface ...` 命名导出再被别的组件 import；公共类型（如 `DiffJumpTarget`）统一放 `types.ts` 用 `import type` 引用。
     - **高亮通道互斥与卡片持久化**：M3-C 冲突来源高亮与 M4-A 分叉高亮共用 `GraphRenderer` 的 `hlSource`/`hlTarget` 字段，靠 `hlMode` 区分画法，**必须由 store 在应用一侧结果时调用另一方的 clear 函数**（`clearConflictHighlight` / `clearDivergenceHighlight`），`CommitGraph.syncHighlight()` 根据 `store.divergence` 是否存在决定调 `setDivergenceHighlight` 还是 `setHighlightSets`。分叉归因卡放在右栏选区模板**之外**（预检卡同级），否则用户在归因列表里单击一个提交（单选）就会把归因卡销毁。
     - **`rev-list -n` 上限与精确计数分开**：`analyze_divergence` 用 `rev-list --count` 算精确总数、`-n 5000` 只用于拉 SHA 列表，前端列表再按 60/120 条分批渲染，避免上万 DOM 卡死右栏。
+13. **审查加固后的安全/竞态契约（后续改动不得回退）**：
+    - **`run_git_capped` 绝不伪造退出码**：杀进程后保留真实 `status.code()` 并返回 `capped: bool`，stdout 按分隔符（`-z` 用 `\0`，否则 `\n`）边界截断。`MergePreview.clean` 必须满足 `!truncated && (code == 0 || alreadyUpToDate)`；`merge-base` 只有退出码 `1` 才是「无共同祖先」，`128` 等必须报错（`attribution.rs` 同理）。
+    - **`git diff` / `rev-list` 路径与统计**：路径匹配必须带 `--literal-pathspecs`（全局 flag，放子命令前）与 `--no-ext-diff`；增删行总数以独立 `--numstat -z` 为准（与 24MiB patch 截断解耦），hunk 内按行首 `+`/`-` 计数（不能排除 `+++`，因为 `---`/`+++` 本身可能就是被增删的内容行）。
+    - **子进程规范**：stdin 必须 `Stdio::null()`、stdout/stderr 双线程排空到 EOF（超上限只丢弃不存）、环境统一 `LC_ALL=C` 与 `GIT_TERMINAL_PROMPT=0`、超时/截断杀进程必须用 `kill_process_tree`（Windows `taskkill /T /F`）杀整棵进程树并有限等待 drain 线程退出。
+    - **Undo `switch` 校验外部 HEAD 漂移**：`UndoEntry` 记录 `expectedHeadRef`/`expectedHeadOid`，回退前比对当前 HEAD，不符返回 `HEAD_DRIFTED` 且保留栈顶。
+    - **store 异步序号与游标**：`refreshSelectionDiffs` 入口统一递增 `diffSeq`/`compareSeq` 并作为 `token` 传给所有分支（含早退清理分支），异步写回前校验 `token` 仍最新。前插新提交后 `nextCursor` 必须加 `freshAdded.length`；`loadMoreLocal` 遇到整页已存在（重复空页）继续向后拉（上限 8 页），若新页父已在已加载布局中则退回 `rebuildLocalPreserving` 保持拓扑。
+    - **行级归因 Worker 与计数器**：`analyzeConflictOverlap` 禁止用 `Math.min(...arr)` 展开大数组，内部受行数/组数/`maxWorkSteps` 预算护栏保护，超限返回 `degraded: true`。store 中 Worker 消息 id 用独立 `fcWorkerMsgSeq`（**不要与归因请求 `fcReqSeq` 混用**）；`terminateConflictWorker` 必须调用 `fcWorkerCancel` resolve Promise，防 Promise 悬挂。
 
 ---
 

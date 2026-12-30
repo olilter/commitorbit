@@ -16,7 +16,8 @@
         对比基准 merge-base: <b>{{ sides.mergeBase.slice(0, 8) }}</b>
       </div>
 
-      <div class="fc-banner" :class="analysis.verdict">{{ analysis.headline }}</div>
+      <div class="fc-banner" :class="analysis.degraded ? 'degraded' : analysis.verdict">{{ analysis.headline }}</div>
+      <div class="fc-verdict-note">说明：行级归因用于解释「两边各改了哪几行」，不能替代合并预检；最终是否冲突请以「合并预检（git merge-tree）」结果为准。</div>
 
       <!-- 强重叠区间列表 -->
       <div v-if="analysis.overlaps.length" class="fc-ov-list">
@@ -103,11 +104,10 @@ watch(() => store.fileConflictSeqToken, () => {
 
 function jumpSide(side: 'target' | 'source', ov: OverlapItem) {
   const range = side === 'target' ? ov.targetNewRange : ov.sourceNewRange
-  const jt: DiffJumpTarget = {
-    newLine: range ? range[0] : null,
-    oldLine: ov.baseStart,
-    seq: ++jumpSeq
-  }
+  // P2-10：只传目标侧的新行号（优先）或纯删除时的旧行号，避免新旧行号同时匹配到不同行导致滚动偏移
+  const jt: DiffJumpTarget = range
+    ? { newLine: range[0], oldLine: null, prefer: 'new', seq: ++jumpSeq }
+    : { newLine: null, oldLine: ov.baseStart, prefer: 'old', seq: ++jumpSeq }
   if (side === 'target') targetJump.value = jt
   else sourceJump.value = jt
 }
@@ -162,6 +162,8 @@ const sourceDiff = computed(() => {
 .fc-banner.conflict-overlap { color: #fecaca; background: rgba(248, 113, 113, 0.1); border-color: rgba(248, 113, 113, 0.28); }
 .fc-banner.only-adjacent { color: #fde68a; background: rgba(251, 191, 36, 0.08); border-color: rgba(251, 191, 36, 0.25); }
 .fc-banner.no-overlap, .fc-banner.no-edits { color: #cbd5e1; background: rgba(255,255,255,0.03); border-color: #2a3140; }
+.fc-banner.degraded { color: #fde68a; background: rgba(251, 191, 36, 0.1); border-color: rgba(251, 191, 36, 0.35); }
+.fc-verdict-note { font-size: 10.5px; color: #94a3b8; line-height: 1.5; margin-top: 5px; }
 .fc-ov-list { display: flex; flex-direction: column; gap: 7px; margin-top: 8px; max-height: 360px; overflow-y: auto; }
 .fc-ov-item { background: rgba(0,0,0,0.25); border: 1px solid rgba(248, 113, 113, 0.25); border-radius: 6px; padding: 7px 8px; }
 .fc-ov-top { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 10.5px; }

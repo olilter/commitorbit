@@ -14,7 +14,7 @@ import type {
   UndoEntry,
   WorktreeOverview
 } from '../core/types'
-import { analyzeConflictOverlap, type ConflictLineAnalysis } from '../core/conflict'
+import { analyzeConflictOverlap, createDegradedConflictAnalysis, type ConflictLineAnalysis } from '../core/conflict'
 import {
   appendLayout,
   applyOffsets,
@@ -155,6 +155,76 @@ export const useGraphStore = defineStore('graph', () => {
   const fileConflictKey = ref('')
   const fileConflictSeqToken = ref(0)
   let fcReqSeq = 0
+  let fcWorker: Worker | null = null
+  let fcWorkerTimer: ReturnType<typeof setTimeout> | null = null
+  let fcWorkerMsgSeq = 0
+  let fcWorkerCancel: (() => void) | null = null
+
+  function terminateConflictWorker() {
+    if (fcWorkerTimer) {
+      clearTimeout(fcWorkerTimer)
+      fcWorkerTimer = null
+    }
+    if (fcWorker) {
+      fcWorker.terminate()
+      fcWorker = null
+    }
+    const cancel = fcWorkerCancel
+    fcWorkerCancel = null
+    if (cancel) cancel()
+  }
+
+  /** 在 Web Worker 中执行行级区间重叠归因（不阻塞主线程）；超时或 Worker 不可用时安全降级 */
+  function runConflictAnalysisOffThread(sides: FileConflictSides, targetLabel: string, sourceLabel: string): Promise<ConflictLineAnalysis> {
+    const opts = { mergeBase: sides.mergeBase, targetLabel, sourceLabel }
+    const fallbackReason = '行级重叠分析耗时超过安全上限（8 秒），已自动终止并降级展示原始两侧 Diff；是否冲突请以合并预检结果为准。'
+
+    if (typeof Worker === 'undefined') {
+      return Promise.resolve().then(() => analyzeConflictOverlap(sides.file, sides.targetSide.patch, sides.sourceSide.patch, opts))
+    }
+
+    return new Promise<ConflictLineAnalysis>((resolve) => {
+      terminateConflictWorker()
+      let settled = false
+      let worker: Worker | null = null
+      const finish = (res: ConflictLineAnalysis) => {
+        if (settled) return
+        settled = true
+        if (fcWorkerTimer) { clearTimeout(fcWorkerTimer); fcWorkerTimer = null }
+        if (worker) worker.terminate()
+        if (fcWorker === worker) fcWorker = null
+        fcWorkerCancel = null
+        resolve(res)
+      }
+      fcWorkerCancel = () => finish(createDegradedConflictAnalysis(sides.file, sides.mergeBase, targetLabel, sourceLabel, '已取消行级重叠分析。'))
+      try {
+        worker = new Worker(new URL('../workers/conflict.worker.ts', import.meta.url), { type: 'module' })
+        fcWorker = worker
+        const id = ++fcWorkerMsgSeq
+        fcWorkerTimer = setTimeout(() => {
+          finish(createDegradedConflictAnalysis(sides.file, sides.mergeBase, targetLabel, sourceLabel, fallbackReason))
+        }, 8000)
+        worker.onmessage = (ev: MessageEvent<{ id: number; ok: boolean; result?: ConflictLineAnalysis; error?: string }>) => {
+          if (ev.data.id !== id) return
+          if (ev.data.ok && ev.data.result) finish(ev.data.result)
+          else finish(createDegradedConflictAnalysis(sides.file, sides.mergeBase, targetLabel, sourceLabel, `行级重叠分析出现异常（${ev.data.error || '未知错误'}），已降级展示原始两侧 Diff，是否冲突请以合并预检为准。`))
+        }
+        worker.onerror = () => {
+          // Worker 构建/加载失败时退回主线程纯函数（正常浏览器/Tauri 构建不会走到这里）
+          if (settled) return
+          settled = true
+          if (fcWorkerTimer) { clearTimeout(fcWorkerTimer); fcWorkerTimer = null }
+          worker?.terminate()
+          if (fcWorker === worker) fcWorker = null
+          resolve(analyzeConflictOverlap(sides.file, sides.targetSide.patch, sides.sourceSide.patch, opts))
+        }
+        const payload = { id, file: sides.file, targetPatch: sides.targetSide.patch, sourcePatch: sides.sourceSide.patch, opts }
+        worker.postMessage(payload)
+      } catch {
+        finish(analyzeConflictOverlap(sides.file, sides.targetSide.patch, sides.sourceSide.patch, opts))
+      }
+    })
+  }
 
   // 非响应式内部句柄
   let unlistenFn: UnlistenFn | null = null
@@ -367,14 +437,27 @@ export const useGraphStore = defineStore('graph', () => {
     const mergePairs = new Set<string>()
     for (const p of precheckResults.value) {
       const isClean = p.clean || p.alreadyUpToDate
+      const label = p.alreadyUpToDate
+        ? '已包含'
+        : p.clean
+          ? '可干净合并'
+          : p.truncated
+            ? `冲突很多（已截断）`
+            : `${p.conflictCount} 个冲突文件`
       out.push({
         sourceSha: p.sourceSha,
         targetSha: p.targetSha,
-        label: p.alreadyUpToDate ? '已包含' : p.clean ? '可干净合并' : `${p.conflictCount} 个冲突文件`,
+        label,
         status: isClean ? 'clean' : 'conflict',
         kind: 'merge',
         conflictFiles: p.conflictFiles,
-        detailHint: `${p.sourceLabel} 合入 ${p.targetLabel}${isClean ? '：三方合并无冲突（绿色实线弧）' : '：三方合并存在冲突（红色弧，悬停查看文件）'}`
+        detailHint: `${p.sourceLabel} 合入 ${p.targetLabel}${
+          isClean
+            ? '：三方合并无冲突（绿色实线弧）'
+            : p.truncated
+              ? '：冲突文件过多，预检输出超过 4MB 已截断；系统保守按冲突展示，绝不会误判为可干净合并（红色弧）'
+              : '：三方合并存在冲突（红色弧，悬停查看文件）'
+        }`
       })
       mergePairs.add([p.sourceSha, p.targetSha].sort().join('|'))
     }
@@ -402,42 +485,55 @@ export const useGraphStore = defineStore('graph', () => {
   }
 
   async function refreshSelectionDiffs() {
+    // P2-4：选区每次变化（含清空、双虚拟早退、stash 失效等所有分支）统一在入口递增序号，使过期 IPC 响应失效
     const sel = selectedShas.value
+    const dToken = ++diffSeq
+    const cToken = ++compareSeq
     if (mode.value !== 'local' || !repoInfo.value) return
     if (sel.length === 1) {
       compareDiff.value = null
       compareDiffError.value = ''
+      compareDiffLoading.value = false
       if (sel[0] === WORKTREE_SHA) {
-        await loadWorktreeDiff()
+        await loadWorktreeDiff(dToken)
       } else if (sel[0].startsWith('STASH-')) {
         const st = stashes.value.find(s => s.virtualSha === sel[0])
-        if (st) await loadStashDiff(st.oid)
+        if (st) await loadStashDiff(st.oid, dToken)
+        else {
+          activeDiff.value = null
+          activeDiffLoading.value = false
+          activeDiffError.value = '该 Stash 已不存在（可能已被外部 pop/drop），请重新选择其他节点。'
+        }
       } else {
-        await loadCommitDiff(sel[0])
+        await loadCommitDiff(sel[0], dToken)
       }
     } else if (sel.length === 2) {
       activeDiff.value = null
       activeDiffError.value = ''
+      activeDiffLoading.value = false
       if (isVirtualSha(sel[0]) || isVirtualSha(sel[1])) {
         compareDiff.value = null
+        compareDiffLoading.value = false
         compareDiffError.value = '工作区 / Stash 虚拟节点不支持双选对比，请单击选中其中一个查看其行级 Diff。'
         return
       }
       // M4-A：双选两个真实提交时自动计算分叉归因（不抢占相机视角）
       void runDivergenceFor(sel[0], sel[1])
-      await loadCompareDiff()
+      await loadCompareDiff(cToken)
     } else {
       activeDiff.value = null
       compareDiff.value = null
       activeDiffError.value = ''
       compareDiffError.value = ''
+      activeDiffLoading.value = false
+      compareDiffLoading.value = false
     }
   }
 
-  async function loadCommitDiff(sha: string) {
+  async function loadCommitDiff(sha: string, token?: number) {
     if (!repoInfo.value) return
     const path = repoInfo.value.path
-    const req = ++diffSeq
+    const req = token ?? ++diffSeq
     activeDiffLoading.value = true
     activeDiffError.value = ''
     try {
@@ -453,10 +549,10 @@ export const useGraphStore = defineStore('graph', () => {
     }
   }
 
-  async function loadWorktreeDiff() {
+  async function loadWorktreeDiff(token?: number) {
     if (!repoInfo.value) return
     const path = repoInfo.value.path
-    const req = ++diffSeq
+    const req = token ?? ++diffSeq
     activeDiffLoading.value = true
     activeDiffError.value = ''
     try {
@@ -472,10 +568,10 @@ export const useGraphStore = defineStore('graph', () => {
     }
   }
 
-  async function loadStashDiff(oid: string) {
+  async function loadStashDiff(oid: string, token?: number) {
     if (!repoInfo.value) return
     const path = repoInfo.value.path
-    const req = ++diffSeq
+    const req = token ?? ++diffSeq
     activeDiffLoading.value = true
     activeDiffError.value = ''
     try {
@@ -491,12 +587,12 @@ export const useGraphStore = defineStore('graph', () => {
     }
   }
 
-  async function loadCompareDiff() {
+  async function loadCompareDiff(token?: number) {
     if (!repoInfo.value || selectedShas.value.length !== 2) return
     const [a, b] = selectedShas.value
     if (isVirtualSha(a) || isVirtualSha(b)) return
     const path = repoInfo.value.path
-    const req = ++compareSeq
+    const req = token ?? ++compareSeq
     compareDiffLoading.value = true
     compareDiffError.value = ''
     try {
@@ -658,12 +754,26 @@ export const useGraphStore = defineStore('graph', () => {
     const path = repoInfo.value.path
     try {
       const realOld = commits.value.filter(c => !c.virtual)
-      const loadedShas = realOld.slice(0, 20000).map(c => c.sha)
+      // 传已加载 SHA（≤5 万全传；更多时传头 2.5 万 + 尾 2.5 万）供后端精确判定历史改写
+      const loadedShas = realOld.length <= 50000
+        ? realOld.map(c => c.sha)
+        : [...realOld.slice(0, 25000), ...realOld.slice(-25000)].map(c => c.sha)
       const [res, wt] = await Promise.all([
         refreshRepository(path, loadedShas),
         fetchWorktreeOverview(path).catch(() => worktree.value)
       ])
       if (seq !== openSeq || mode.value !== 'local') return
+
+      // 在覆盖 commitMap / refs 前计算「已加载提交上的分支/标签徽标签名」
+      const refSig = (list: RefInfo[]) =>
+        list
+          .filter(r => r.kind !== 'stash' && commitMap.has(r.sha))
+          .map(r => `${r.fullName}:${r.sha}${r.isHead ? '*' : ''}`)
+          .sort()
+          .join('|')
+      const prevRefSig = refSig(refs.value)
+      const newRefSig = refSig(res.info.refs)
+      const prevVirtualSig = commits.value.filter(c => c.virtual).map(c => c.sha).join('|')
 
       repoInfo.value = res.info
       refs.value = res.info.refs
@@ -671,7 +781,7 @@ export const useGraphStore = defineStore('graph', () => {
       worktree.value = wt
 
       if (res.historyRewritten) {
-        // rebase / amend / reset 导致已加载提交消失：安全重建（保留仍存在的拖拽 offsets）
+        // rebase / amend / reset 导致已加载提交消失：后端按已加载数量恢复历史切片（不再静默裁到 2000）
         const nextReal = res.headPage.commits
         commitMap.clear()
         for (const c of nextReal) commitMap.set(c.sha, c)
@@ -681,7 +791,7 @@ export const useGraphStore = defineStore('graph', () => {
         rebuildLocalPreserving(nextReal, true)
         selectedShas.value = selectedShas.value.filter(s => isVirtualSha(s) || commitMap.has(s))
         void refreshSelectionDiffs()
-        lastSyncText.value = '检测到历史改写，已保留拖拽并安全重排'
+        lastSyncText.value = `检测到历史改写，已恢复 ${nextReal.length} 个已加载提交并安全重排`
       } else {
         const seen = new Set(realOld.map(c => c.sha))
         const freshAdded: CompactCommit[] = []
@@ -693,22 +803,55 @@ export const useGraphStore = defineStore('graph', () => {
         }
         for (const c of freshAdded) commitMap.set(c.sha, c)
         const nextReal = [...freshAdded, ...realOld]
-        if (nextCursor.value !== null && Number(nextCursor.value) >= res.totalCount) {
-          hasMore.value = false
-        } else if (nextCursor.value !== null) {
-          hasMore.value = true
-        }
-        rebuildLocalPreserving(nextReal, true)
 
-        if (fromWatch) {
-          if (freshAdded.length > 0 || res.info.headSha !== undefined) {
+        // 前插 freshAdded 后，后端全局 order 头部变长，游标需同步偏移 freshAdded.length，避免反复翻到已加载区间
+        if (nextCursor.value !== null) {
+          const curOffset = Number(nextCursor.value)
+          if (Number.isFinite(curOffset)) {
+            const shifted = curOffset + freshAdded.length
+            nextCursor.value = String(shifted)
+            hasMore.value = shifted < res.totalCount
+          }
+        }
+
+        const nextVirtualSig = composeDisplayCommits(nextReal, wt, stashes.value, res.info.headSha)
+          .filter(c => c.virtual).map(c => c.sha).join('|')
+
+        if (freshAdded.length > 0 || prevRefSig !== newRefSig || prevVirtualSig !== nextVirtualSig) {
+          rebuildLocalPreserving(nextReal, true)
+        } else {
+          // 无新增提交且拓扑/徽标/虚拟节点集合未变（如纯 git add 改 index）：只原地更新虚拟节点文案，不全量重排
+          const nextDisplay = composeDisplayCommits(nextReal, wt, stashes.value, res.info.headSha)
+          for (let i = 0; i < nextDisplay.length; i++) {
+            const vc = nextDisplay[i]
+            if (!vc.virtual) break
+            const idx = layout.value?.bySha.get(vc.sha)
+            if (idx !== undefined && layout.value) {
+              const node = layout.value.nodes[idx]
+              if (node) {
+                node.subject = vc.subject
+                node.tags = vc.refs ? vc.refs.slice() : []
+              }
+            }
+            commits.value[i] = vc
+          }
+          bump()
+        }
+
+        if (res.addedTruncated) {
+          lastSyncText.value = `新增提交较多，本次已先显示前 ${freshAdded.length} 条，其余可向左滚动继续加载`
+        } else if (fromWatch) {
+          if (freshAdded.length > 0 || prevRefSig !== newRefSig) {
             autoSyncCount.value += 1
             lastSyncText.value = freshAdded.length > 0
               ? `自动生长 +${freshAdded.length} 个提交`
               : '已自动同步分支引用'
+          } else {
+            autoSyncCount.value += 1
+            lastSyncText.value = '已自动同步工作区状态'
           }
         } else {
-          lastSyncText.value = freshAdded.length > 0 ? `新增 ${freshAdded.length} 个提交` : '已刷新'
+          lastSyncText.value = freshAdded.length > 0 ? `新增 ${freshAdded.length} 个提交` : '已刷新（拓扑无变化）'
         }
 
         // 工作区 Diff 或新提交出现在当前选区时刷新当前 Diff 内容
@@ -743,23 +886,47 @@ export const useGraphStore = defineStore('graph', () => {
     loadingMore.value = true
     try {
       const t0 = performance.now()
-      const page = await fetchGraphPage(repoInfo.value.path, nextCursor.value, 500)
-      const newCommits = page.commits.filter(c => !commitMap.has(c.sha))
-      const nextReal = [...commits.value.filter(c => !c.virtual), ...newCommits]
-      for (const c of newCommits) commitMap.set(c.sha, c)
-      // 已有节点位置严格不变，仅向尾部 appendLayout 追加更早历史切片
-      appendLayout(layout.value, newCommits, refs.value, defaultBranch.value)
-      computeMainChain(layout.value, commitMap, defaultBranch.value, refs.value)
-      for (const c of newCommits) {
-        const idx = layout.value.bySha.get(c.sha)
-        if (idx === undefined) continue
-        const n = layout.value.nodes[idx]
-        const off = offsets.get(n.sha)
-        if (off) { n.x = n.bx + off.dx; n.y = n.by + off.dy }
+      // P2-5 空页保护：游标落在已加载区间时会连续拿到 0 条新提交，自动连续拉取直到拿到新提交或游标前进超限
+      let curCursor: string | null = nextCursor.value
+      let moreFlag: boolean = hasMore.value
+      const newCommits: CompactCommit[] = []
+      const MAX_EMPTY_PAGE_FETCHES = 8
+      for (let attempt = 0; attempt < MAX_EMPTY_PAGE_FETCHES && curCursor !== null && moreFlag; attempt++) {
+        const page = await fetchGraphPage(repoInfo.value.path, curCursor, 500)
+        for (const c of page.commits) {
+          if (!commitMap.has(c.sha) && !newCommits.some(x => x.sha === c.sha)) newCommits.push(c)
+        }
+        curCursor = page.nextCursor
+        moreFlag = page.hasMore
+        if (newCommits.length > 0) break
       }
-      commits.value = markRaw(composeDisplayCommits(nextReal, worktree.value, stashes.value, repoInfo.value.headSha))
-      nextCursor.value = page.nextCursor
-      hasMore.value = page.hasMore
+      const realOld = commits.value.filter(c => !c.virtual)
+      const nextReal = [...realOld, ...newCommits]
+
+      // 拓扑保护：若新切片引用了已加载的早期父节点（offset 漂移兜底场景），走保位置重建而非尾部 appendLayout
+      const parentAlreadyLoaded = newCommits.some(c => c.parents.some(p => {
+        const pi = layout.value?.bySha.get(p)
+        return pi !== undefined && pi < layout.value!.count
+      }))
+
+      for (const c of newCommits) commitMap.set(c.sha, c)
+      if (parentAlreadyLoaded) {
+        rebuildLocalPreserving(nextReal, true)
+      } else if (newCommits.length > 0) {
+        // 已有节点位置严格不变，仅向尾部 appendLayout 追加更早历史切片
+        appendLayout(layout.value, newCommits, refs.value, defaultBranch.value)
+        computeMainChain(layout.value, commitMap, defaultBranch.value, refs.value)
+        for (const c of newCommits) {
+          const idx = layout.value.bySha.get(c.sha)
+          if (idx === undefined) continue
+          const n = layout.value.nodes[idx]
+          const off = offsets.get(n.sha)
+          if (off) { n.x = n.bx + off.dx; n.y = n.by + off.dy }
+        }
+        commits.value = markRaw(composeDisplayCommits(nextReal, worktree.value, stashes.value, repoInfo.value.headSha))
+      }
+      nextCursor.value = curCursor
+      hasMore.value = moreFlag
       totalLoaded.value = nextReal.length
       metrics.value.lastPageMs = Math.round((performance.now() - t0) * 10) / 10
       bump()
@@ -1068,6 +1235,7 @@ export const useGraphStore = defineStore('graph', () => {
 
   function closeFileConflictAttribution() {
     fcReqSeq++
+    terminateConflictWorker()
     fileConflictSides.value = null
     fileConflictAnalysis.value = null
     fileConflictLoading.value = false
@@ -1086,11 +1254,10 @@ export const useGraphStore = defineStore('graph', () => {
       const sides = await getFileConflictSides(path, item.mergeBase ?? null, item.targetSha, item.sourceSha, file)
       if (req !== fcReqSeq || mode.value !== 'local') return false
       fileConflictSides.value = markRaw(sides)
-      fileConflictAnalysis.value = markRaw(analyzeConflictOverlap(sides.file, sides.targetSide.patch, sides.sourceSide.patch, {
-        mergeBase: sides.mergeBase,
-        targetLabel: item.targetLabel,
-        sourceLabel: item.sourceLabel
-      }))
+      // 移到 Web Worker 异步分析，避免大补丁同步阻塞 UI 主线程
+      const analysis = await runConflictAnalysisOffThread(sides, item.targetLabel, item.sourceLabel)
+      if (req !== fcReqSeq || mode.value !== 'local') return false
+      fileConflictAnalysis.value = markRaw(analysis)
       fileConflictSeqToken.value++
       return true
     } catch (e) {
@@ -1101,8 +1268,12 @@ export const useGraphStore = defineStore('graph', () => {
     }
   }
 
-  // 首次获取 store 时同步生成默认 10 万星轨
-  loadBenchmark(100000)
+  onScopeDispose(() => terminateConflictWorker())
+
+  // 首帧之后再生成默认 10 万压测星轨，避免同步生成占用首屏前约 80ms JS 时间
+  setTimeout(() => {
+    if (!layout.value && mode.value === 'benchmark') loadBenchmark(100000)
+  }, 0)
 
   return {
     mode, loading, loadingMore, errorMsg,
@@ -1126,6 +1297,7 @@ export const useGraphStore = defineStore('graph', () => {
     runMergePrecheck, runPrecheckSelected, runPrecheckBranches, removePrecheck, clearPrechecks,
     runCreateBranch, runSwitchBranch, runCreateTag, runUndoLast, refreshUndoStack,
     toggleConflictHighlight, clearConflictHighlight,
-    runDivergenceFor, clearDivergenceHighlight, openFileConflictAttribution, closeFileConflictAttribution
+    runDivergenceFor, clearDivergenceHighlight, openFileConflictAttribution, closeFileConflictAttribution,
+    loadDetail
   }
 })

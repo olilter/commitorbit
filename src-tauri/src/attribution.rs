@@ -120,8 +120,8 @@ pub(crate) fn analyze_divergence_inner(
         64 * 1024,
     )?;
     let mb = String::from_utf8_lossy(&mb_out.stdout).trim().to_string();
-    if mb_out.code != 0 || mb.len() != 40 || !mb.bytes().all(|b| b.is_ascii_hexdigit()) {
-        // 无关历史（unrelated histories）没有共同祖先，明确返回 null 由前端给出解释而非报错
+    if mb_out.code == 1 {
+        // 仅退出码 1 表示确实无共同祖先（无关历史），对象库损坏等 128+ 致命错误必须报错
         return Ok(DivergenceResult {
             a_sha,
             b_sha,
@@ -133,6 +133,13 @@ pub(crate) fn analyze_divergence_inner(
             behind_count: 0,
             list_truncated: false,
         });
+    }
+    if mb_out.code != 0 || mb.len() != 40 || !mb.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(OpsError::git(format!(
+            "查询 merge-base 失败 (exit {})：{}",
+            mb_out.code,
+            if mb_out.stderr.trim().is_empty() { "共同祖先输出异常或对象缺失" } else { mb_out.stderr.trim() }
+        )));
     }
 
     let subj_out = run_git_strs(
@@ -235,9 +242,9 @@ fn parse_side_file_diff(sha: &str, raw: &[u8]) -> SideFileDiff {
     let mut additions = 0i64;
     let mut deletions = 0i64;
     for line_raw in raw_body.split_inclusive('\n') {
-        if line_raw.starts_with('+') && !line_raw.starts_with("+++") {
+        if line_raw.starts_with('+') {
             additions += 1;
-        } else if line_raw.starts_with('-') && !line_raw.starts_with("---") {
+        } else if line_raw.starts_with('-') {
             deletions += 1;
         }
     }
@@ -322,6 +329,12 @@ pub(crate) fn get_file_conflict_sides_inner(
             )?;
             let mb = String::from_utf8_lossy(&mb_out.stdout).trim().to_string();
             if mb_out.code != 0 || mb.len() != 40 {
+                if mb_out.code != 1 {
+                    return Err(OpsError::git(format!(
+                        "查询共同祖先 (merge-base) 失败 (exit {})：{}",
+                        mb_out.code, mb_out.stderr
+                    )));
+                }
                 return Err(OpsError::git(
                     "目标与源分支没有共同祖先 (merge-base)，无法进行行级归因对比。",
                 ));

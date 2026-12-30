@@ -4,6 +4,9 @@
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
@@ -17,6 +20,25 @@ const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 const MAX_FILE_PATCH_BYTES: usize = 300 * 1024;
 const MAX_STORED_PATCH_BYTES: usize = 6 * 1024 * 1024;
 const MAX_FILES: usize = 500;
+const GIT_DEFAULT_TIMEOUT: Duration = Duration::from_secs(45);
+const GIT_MERGE_TREE_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// Windows 下连同孙进程一起终止进程树，避免超时 kill 后管道被孙进程占用导致 join 卡死。
+pub(crate) fn kill_process_tree(child: &mut std::process::Child) {
+    let pid = child.id();
+    #[cfg(target_os = "windows")]
+    {
+        let mut tk = Command::new("taskkill");
+        tk.args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW);
+        let _ = tk.status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -65,6 +87,8 @@ pub struct MergePreview {
     pub source_sha: String,
     pub target_sha: String,
     pub merge_base: Option<String>,
+    /// stdout 超过 4MB 上限被截断时为 true；此时 clean 必为 false（保守不判干净）
+    pub truncated: bool,
 }
 
 struct GitOut {
@@ -88,65 +112,128 @@ fn base_command(repo_path: &str) -> Command {
     let mut cmd = Command::new("git");
     cmd.current_dir(repo_path)
         .args(["--no-pager", "-c", "core.quotepath=false", "-c", "color.ui=false"])
-        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_EDITOR", "true")
+        .env("LC_ALL", "C");
     #[cfg(target_os = "windows")]
     cmd.creation_flags(CREATE_NO_WINDOW);
     cmd
 }
 
-/// 运行 git 并限制 stdout/stderr 读取上限，避免超大 diff 撑爆内存或管道缓冲区死锁。
-fn run_git_capped(repo_path: &str, args: &[String], max_bytes: usize) -> Result<GitOut, String> {
+/// 持续排空管道直到 EOF，只保留前 max_store 字节（防 EPIPE/SIGPIPE 提前失败与写满死锁）。
+fn drain_pipe<R: Read + Send + 'static>(
+    mut pipe: R,
+    max_store: usize,
+    total_bytes: Arc<AtomicUsize>,
+) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut stored = Vec::new();
+        let mut chunk = [0u8; 16384];
+        loop {
+            match pipe.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    total_bytes.fetch_add(n, Ordering::Relaxed);
+                    if stored.len() < max_store {
+                        let take = (max_store - stored.len()).min(n);
+                        stored.extend_from_slice(&chunk[..take]);
+                    }
+                }
+            }
+        }
+        stored
+    })
+}
+
+/// 按分隔符（普通文本 `\n`，`-z` 输出 `\0`）把缓冲区截到最后一个完整边界，避免半个 token。
+fn truncate_to_boundary(buf: &mut Vec<u8>, max_bytes: usize, sep: u8) {
+    let limit = max_bytes.min(buf.len());
+    let mut end = limit;
+    while end > 0 && buf[end - 1] != sep {
+        end -= 1;
+    }
+    if end > 0 {
+        buf.truncate(end);
+    } else {
+        buf.truncate(limit);
+    }
+}
+
+/// 运行 git 并限制存储上限；超限时设置 capped=true 并保留真实退出码，绝不伪造 code=0。
+fn run_git_capped(
+    repo_path: &str,
+    args: &[String],
+    max_bytes: usize,
+    timeout: Duration,
+    nul_delimited: bool,
+) -> Result<GitOut, String> {
     let mut cmd = base_command(repo_path);
     cmd.args(args);
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("无法启动 git（请确认 Git 已安装并在 PATH 中）: {e}"))?;
 
-    let mut out_pipe = child.stdout.take().ok_or("无法读取 git stdout")?;
-    let mut err_pipe = child.stderr.take().ok_or("无法读取 git stderr")?;
-    let err_handle = std::thread::spawn(move || {
-        let mut b = Vec::new();
-        let _ = (&mut err_pipe).take(256 * 1024).read_to_end(&mut b);
-        b
-    });
+    let out_pipe = child.stdout.take().ok_or("无法读取 git stdout")?;
+    let err_pipe = child.stderr.take().ok_or("无法读取 git stderr")?;
+    let out_total = Arc::new(AtomicUsize::new(0));
+    let capped_flag = Arc::new(AtomicBool::new(false));
+    let out_handle = drain_pipe(out_pipe, max_bytes, out_total.clone());
+    let err_total = Arc::new(AtomicUsize::new(0));
+    let err_handle = drain_pipe(err_pipe, 256 * 1024, err_total);
 
-    let mut buf = Vec::new();
-    let read_res = (&mut out_pipe)
-        .take((max_bytes as u64) + 1)
-        .read_to_end(&mut buf);
+    let started = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if out_total.load(Ordering::Relaxed) > max_bytes {
+                    capped_flag.store(true, Ordering::Relaxed);
+                    kill_process_tree(&mut child);
+                    break child
+                        .try_wait()
+                        .ok()
+                        .flatten()
+                        .expect("child.wait inside kill_process_tree caches status");
+                }
+                if started.elapsed() >= timeout {
+                    kill_process_tree(&mut child);
+                    return Err(format!(
+                        "git 命令超过 {} 秒未完成，已终止（可能是外部 diff 工具或锁等待挂起）",
+                        timeout.as_secs()
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Err(e) => {
+                kill_process_tree(&mut child);
+                return Err(format!("等待 git 结束失败: {e}"));
+            }
+        }
+    };
 
-    let capped = buf.len() > max_bytes;
+    let mut buf = out_handle.join().unwrap_or_default();
+    let capped = capped_flag.load(Ordering::Relaxed)
+        || out_total.load(Ordering::Relaxed) > max_bytes
+        || buf.len() > max_bytes;
     if capped {
-        let mut end = max_bytes.min(buf.len());
-        while end > 0 && buf[end - 1] != b'\n' {
-            end -= 1;
-        }
-        if end > 0 {
-            buf.truncate(end);
-        } else {
-            buf.truncate(max_bytes);
-        }
-        let _ = child.kill();
-    }
-    let status = child.wait().map_err(|e| format!("等待 git 结束失败: {e}"))?;
-    if let Err(e) = read_res {
-        return Err(format!("读取 git 输出失败: {e}"));
+        truncate_to_boundary(&mut buf, max_bytes, if nul_delimited { b'\0' } else { b'\n' });
     }
     let err_bytes = err_handle.join().unwrap_or_default();
-    let raw_code = status.code().unwrap_or(-1);
     Ok(GitOut {
         stdout: buf,
         stderr: String::from_utf8_lossy(&err_bytes).trim().to_string(),
-        code: if capped { 0 } else { raw_code },
+        code: status.code().unwrap_or(-1),
         capped,
     })
 }
 
 fn run_git_small(repo_path: &str, args: &[&str]) -> Result<GitOut, String> {
     let owned: Vec<String> = args.iter().map(|s| s.to_string()).collect();
-    run_git_capped(repo_path, &owned, 4 * 1024 * 1024)
+    let nul = args.iter().any(|a| *a == "-z" || a.contains("--porcelain"));
+    run_git_capped(repo_path, &owned, 4 * 1024 * 1024, GIT_DEFAULT_TIMEOUT, nul)
 }
 
 fn short_sha(sha: &str) -> String {
@@ -258,6 +345,7 @@ fn run_diff_and_parse(
     let mut patch_args = vec![
         "diff".to_string(),
         "--no-color".to_string(),
+        "--no-ext-diff".to_string(),
         "-M".to_string(),
     ];
     for f in extra_flags {
@@ -270,6 +358,7 @@ fn run_diff_and_parse(
         "diff".to_string(),
         "--name-status".to_string(),
         "-z".to_string(),
+        "--no-ext-diff".to_string(),
         "-M".to_string(),
     ];
     for f in extra_flags {
@@ -278,25 +367,49 @@ fn run_diff_and_parse(
     ns_args.extend(rev_args.iter().cloned());
     ns_args.push("--".to_string());
 
-    let patch_out = run_git_capped(repo_path, &patch_args, 24 * 1024 * 1024)?;
-    if patch_out.code != 0 {
+    let mut numstat_args = vec![
+        "diff".to_string(),
+        "--numstat".to_string(),
+        "-z".to_string(),
+        "--no-ext-diff".to_string(),
+        "-M".to_string(),
+    ];
+    for f in extra_flags {
+        numstat_args.push((*f).to_string());
+    }
+    numstat_args.extend(rev_args.iter().cloned());
+    numstat_args.push("--".to_string());
+
+    let patch_out = run_git_capped(repo_path, &patch_args, 24 * 1024 * 1024, GIT_DEFAULT_TIMEOUT, false)?;
+    if patch_out.code != 0 && !patch_out.capped {
         return Err(format!("git diff 失败: {}", patch_out.stderr));
     }
-    let ns_out = run_git_capped(repo_path, &ns_args, 8 * 1024 * 1024)?;
-    let entries = if ns_out.code == 0 {
+    let ns_out = run_git_capped(repo_path, &ns_args, 8 * 1024 * 1024, GIT_DEFAULT_TIMEOUT, true)?;
+    let entries = if ns_out.code == 0 || ns_out.capped {
         parse_name_status_z(&ns_out.stdout)
     } else {
         Vec::new()
     };
+    // 精确增删统计独立走 --numstat -z，与 patch 文本截断完全解耦
+    let numstat_out = run_git_capped(repo_path, &numstat_args, 8 * 1024 * 1024, GIT_DEFAULT_TIMEOUT, true)?;
+    let numstat_entries: Vec<(String, i64, i64)> = if numstat_out.code == 0 || numstat_out.capped {
+        parse_numstat_z_vec(&numstat_out.stdout)
+    } else {
+        Vec::new()
+    };
+    let numstat_map: HashMap<&str, (i64, i64)> = numstat_entries
+        .iter()
+        .map(|(p, a, d)| (p.as_str(), (*a, *d)))
+        .collect();
 
     let patch_text = String::from_utf8_lossy(&patch_out.stdout);
     let chunks = split_patch_chunks(&patch_text);
-    let total_files = entries.len().max(chunks.len());
+    let total_files = entries.len().max(chunks.len()).max(numstat_entries.len());
     let mut files = Vec::new();
     let mut additions = 0i64;
     let mut deletions = 0i64;
     let mut stored_bytes = 0usize;
-    let mut budget_truncated = patch_out.capped;
+    let mut budget_truncated = patch_out.capped || numstat_out.capped || ns_out.capped;
 
     for (idx, chunk) in chunks.iter().enumerate() {
         let (path, kind, old_path) = entries.get(idx).cloned().unwrap_or_else(|| {
@@ -306,8 +419,8 @@ fn run_diff_and_parse(
         let mut body_start: Option<usize> = None;
         let mut pos = 0usize;
         let mut in_hunk = false;
-        let mut add = 0i64;
-        let mut del = 0i64;
+        let mut hunk_add = 0i64;
+        let mut hunk_del = 0i64;
         let mut binary_notice: Option<String> = None;
 
         for line_raw in chunk.split_inclusive('\n') {
@@ -325,16 +438,18 @@ fn run_diff_and_parse(
                     in_hunk = false;
                 }
             }
+            // hunk 内首字符即增删标记：内容为 "--" 的删除行输出 "---"，不能被误判为文件头
             if in_hunk {
-                if line.starts_with('+') && !line.starts_with("+++") {
-                    add += 1;
-                } else if line.starts_with('-') && !line.starts_with("---") {
-                    del += 1;
+                if line.starts_with('+') {
+                    hunk_add += 1;
+                } else if line.starts_with('-') {
+                    hunk_del += 1;
                 }
             }
             pos += line_raw.len();
         }
 
+        let (add, del) = numstat_map.get(path.as_str()).copied().unwrap_or((hunk_add, hunk_del));
         additions += add;
         deletions += del;
         let is_binary = binary_notice.is_some();
@@ -397,6 +512,40 @@ fn run_diff_and_parse(
     })
 }
 
+fn parse_numstat_z_vec(bytes: &[u8]) -> Vec<(String, i64, i64)> {
+    let text = String::from_utf8_lossy(bytes);
+    let tokens: Vec<&str> = text.split('\0').collect();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let tok = tokens[i];
+        if tok.is_empty() {
+            i += 1;
+            continue;
+        }
+        let mut parts = tok.splitn(3, '\t');
+        let a = parts.next().unwrap_or("0").parse::<i64>().unwrap_or(0);
+        let d = parts.next().unwrap_or("0").parse::<i64>().unwrap_or(0);
+        let p = parts.next().unwrap_or("");
+        i += 1;
+        if p.is_empty() {
+            // rename with -z: "<a>\t<d>\t\0<old>\0<new>\0"
+            if i + 1 >= tokens.len() {
+                break; // 截断残尾，丢弃不完整记录
+            }
+            let _old_p = tokens[i];
+            let new_p = tokens[i + 1];
+            i += 2;
+            if !new_p.is_empty() {
+                out.push((new_p.to_string(), a, d));
+            }
+        } else {
+            out.push((p.to_string(), a, d));
+        }
+    }
+    out
+}
+
 /// 供 CommitDetail 填充真实增删行数：key 为新路径（删除文件则为原路径）。
 pub fn commit_numstat_map(repo_path: &str, sha: &str) -> HashMap<String, (i64, i64)> {
     let mut map = HashMap::new();
@@ -405,34 +554,14 @@ pub fn commit_numstat_map(repo_path: &str, sha: &str) -> HashMap<String, (i64, i
         "diff".into(),
         "--numstat".into(),
         "-z".into(),
-        "-M".into(),
+        "--no-ext-diff".into(),
         base,
         sha.into(),
         "--".into(),
     ];
-    if let Ok(out) = run_git_capped(repo_path, &args, 8 * 1024 * 1024) {
-        if out.code == 0 {
-            let text = String::from_utf8_lossy(&out.stdout);
-            let tokens: Vec<&str> = text.split('\0').filter(|t| !t.is_empty()).collect();
-            let mut i = 0;
-            while i < tokens.len() {
-                let mut parts = tokens[i].splitn(3, '\t');
-                let a = parts.next().unwrap_or("0").parse::<i64>().unwrap_or(0);
-                let d = parts.next().unwrap_or("0").parse::<i64>().unwrap_or(0);
-                let p = parts.next().unwrap_or("");
-                i += 1;
-                if p.is_empty() {
-                    // rename with -z: "<a>\t<d>\t\0<old>\0<new>\0"
-                    let _old_p = tokens.get(i).copied().unwrap_or("");
-                    let new_p = tokens.get(i + 1).copied().unwrap_or("");
-                    i += 2;
-                    if !new_p.is_empty() {
-                        map.insert(new_p.to_string(), (a, d));
-                    }
-                } else {
-                    map.insert(p.to_string(), (a, d));
-                }
-            }
+    if let Ok(out) = run_git_capped(repo_path, &args, 8 * 1024 * 1024, GIT_DEFAULT_TIMEOUT, true) {
+        for (p, a, d) in parse_numstat_z_vec(&out.stdout) {
+            map.insert(p, (a, d));
         }
     }
     map
@@ -609,17 +738,21 @@ pub fn preview_merge_inner(
     let target_sha = resolve_commit(repo_path, target_rev)?;
     let source_sha = resolve_commit(repo_path, source_rev)?;
 
-    let merge_base = run_git_small(repo_path, &["merge-base", &target_sha, &source_sha])
-        .ok()
-        .filter(|o| o.code == 0)
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .filter(|s| s.len() == 40);
+    let mb_out = run_git_small(repo_path, &["merge-base", &target_sha, &source_sha])?;
+    let merge_base = if mb_out.code == 0 && !mb_out.capped {
+        let s = String::from_utf8_lossy(&mb_out.stdout).trim().to_string();
+        if s.len() == 40 { Some(s) } else { None }
+    } else if mb_out.code == 1 {
+        None
+    } else {
+        return Err(format!("merge-base 查询失败 (exit {})：{}", mb_out.code, mb_out.stderr));
+    };
 
     let already = run_git_small(
         repo_path,
         &["merge-base", "--is-ancestor", &source_sha, &target_sha],
     )
-    .map(|o| o.code == 0)
+    .map(|o| o.code == 0 && !o.capped)
     .unwrap_or(false);
 
     let run_mt = |extra: &[&str]| -> Result<GitOut, String> {
@@ -635,14 +768,16 @@ pub fn preview_merge_inner(
         }
         args.push(target_sha.clone());
         args.push(source_sha.clone());
-        run_git_capped(repo_path, &args, 4 * 1024 * 1024)
+        run_git_capped(repo_path, &args, 4 * 1024 * 1024, GIT_MERGE_TREE_TIMEOUT, true)
     };
 
     let mut out = run_mt(&[])?;
-    if out.code != 0 && out.code != 1 && out.stderr.contains("unrelated histories") {
+    if !out.capped && out.code != 0 && out.code != 1 && out.stderr.contains("unrelated histories") {
         out = run_mt(&["--allow-unrelated-histories"])?;
     }
-    if out.code != 0 && out.code != 1 {
+    // capped 时退出码可能因强制终止而被系统置为 1/非0/非1，不能据此判错误也不能判干净；
+    // 未截断时只允许退出码 0（干净）与 1（冲突）。
+    if !out.capped && out.code != 0 && out.code != 1 {
         return Err(format!("merge-tree 预检失败 (exit {}): {}", out.code, out.stderr));
     }
 
@@ -659,7 +794,9 @@ pub fn preview_merge_inner(
             }
         }
     }
-    let clean = out.code == 0 || already;
+    let truncated = out.capped;
+    // 核心安全承诺：capped（结果过大已截断）时绝不判为 clean
+    let clean = !truncated && (out.code == 0 || already);
     let conflict_count = if clean { 0 } else { files.len() };
     if clean {
         files.clear();
@@ -673,6 +810,7 @@ pub fn preview_merge_inner(
         source_sha,
         target_sha,
         merge_base,
+        truncated,
     })
 }
 
@@ -748,12 +886,20 @@ mod tests {
     }
 
     fn git(dir: &PathBuf, args: &[&str]) {
+        let out = git_out(dir, args);
+        assert!(out.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
+    }
+
+    fn git_out(dir: &PathBuf, args: &[&str]) -> std::process::Output {
         let mut cmd = Command::new("git");
-        cmd.current_dir(dir).args(args);
+        cmd.current_dir(dir)
+            .args(args)
+            .env("LC_ALL", "C")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .stdin(Stdio::null());
         #[cfg(target_os = "windows")]
         cmd.creation_flags(CREATE_NO_WINDOW);
-        let out = cmd.output().expect("run git in temp repo");
-        assert!(out.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
+        cmd.output().expect("run git in temp repo")
     }
 
     fn make_repo() -> TempRepo {
@@ -767,6 +913,7 @@ mod tests {
         git(&path, &["config", "user.email", "test@local"]);
         git(&path, &["config", "user.name", "test"]);
         git(&path, &["config", "core.autocrlf", "false"]);
+        git(&path, &["config", "commit.gpgsign", "false"]);
         fs::write(path.join("hello.txt"), "line1\nline2\nline3\n").unwrap();
         git(&path, &["add", "hello.txt"]);
         git(&path, &["commit", "-q", "-m", "init"]);
@@ -850,5 +997,128 @@ mod tests {
         assert!(!ov_clean.has_changes, "stash 后工作区应干净");
         let sd = stash_diff_inner(&p, "stash@{0}").unwrap();
         assert!(sd.files.iter().any(|f| f.path == "hello.txt"));
+    }
+
+    #[test]
+    fn diff_counts_dash_dash_content_and_numstat_exact() {
+        let tr = make_repo();
+        let dir = &tr.path;
+        let p = dir.to_string_lossy().to_string();
+        // 文件原有 "--\n--x\n--y\n"（不含 "++" 避免被 git 匹配为公共上下文），新内容为 "++\n+++\nplain\n"
+        // 真实 git diff 将输出 "---"、"---x"、"---y"（内容以 -- 开头的删除行）与 "++"、"++++"（内容以 ++ 开头的新增行）
+        fs::write(dir.join("dash.txt"), "--\n--x\n--y\n").unwrap();
+        git(dir, &["add", "dash.txt"]);
+        git(dir, &["commit", "-qm", "add dash content"]);
+        let base_sha = git_out(dir, &["rev-parse", "HEAD"]);
+        let base_sha = String::from_utf8(base_sha.stdout).unwrap().trim().to_string();
+
+        fs::write(dir.join("dash.txt"), "++\n+++\nplain\n").unwrap();
+        git(dir, &["add", "dash.txt"]);
+        git(dir, &["commit", "-qm", "modify dash lines"]);
+
+        let d = commit_diff_inner(&p, "HEAD").unwrap();
+        assert_eq!(d.additions, 3, "含 +++ 内容的新增行必须计入: {d:?}");
+        assert_eq!(d.deletions, 3, "含 --- 内容的删除行必须计入: {d:?}");
+        assert_eq!(d.files[0].additions, 3);
+        assert_eq!(d.files[0].deletions, 3);
+        assert_ne!(base_sha.len(), 0);
+    }
+
+    fn git_with_stdin(dir: &PathBuf, args: &[&str], input: &[u8]) -> String {
+        let mut cmd = Command::new("git");
+        cmd.current_dir(dir)
+            .args(args)
+            .env("LC_ALL", "C")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(target_os = "windows")]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        let mut child = cmd.spawn().expect("spawn git stdin");
+        child.stdin.take().unwrap().write_all(input).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "git {:?}: {}", args, String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    use std::io::Write;
+
+    #[test]
+    fn run_git_capped_truncates_at_nul_boundary_and_keeps_capped_flag() {
+        let tr = make_repo();
+        // 输出 300_000 个 NUL 分隔 token（约 3.6MB）与 400_000 个（约 4.8MB > 4MiB 上限）
+        // 使用 git 内置 hash-object 不需要文件：直接用一个大的别名脚本太长，改用 git ls-tree 输出大量对象：
+        // 先构造一棵 12_000 项的树，ls-tree -z 输出即包含大量路径
+        let blob = git_with_stdin(&tr.path, &["hash-object", "-w", "--stdin"], b"hello\n");
+        let mut tree_in = String::new();
+        for i in 0..12_000 {
+            tree_in.push_str(&format!("100644 blob {blob}\tdirectory-name-padding-{i:05}-file.txt\0"));
+        }
+        // git mktree -z 要求输入 NUL 分隔
+        let tree_sha = git_with_stdin(&tr.path, &["mktree", "-z"], tree_in.as_bytes());
+        let out = run_git_capped(
+            &tr.path.to_string_lossy(),
+            &["ls-tree".into(), "-r".into(), "-z".into(), "--name-only".into(), tree_sha],
+            64 * 1024,
+            GIT_DEFAULT_TIMEOUT,
+            true,
+        )
+        .unwrap();
+        assert!(out.capped, "超过 64KB 必须标记 capped");
+        assert_eq!(out.code, 0, "子进程正常完成时保留真实退出码 0");
+        assert!(out.stdout.len() <= 64 * 1024);
+        assert_eq!(out.stdout.last().copied(), Some(b'\0'), "NUL 分隔截断后最后一个字节必须是完整边界 NUL");
+        assert!(!String::from_utf8_lossy(&out.stdout).contains('\n'));
+    }
+
+    #[test]
+    fn merge_preview_over_4mib_never_reports_clean() {
+        // P1-1 复现：32,000 个冲突文件使 merge-tree -z 输出超过 4MiB
+        let tr = make_repo();
+        let dir = &tr.path;
+        let p = dir.to_string_lossy().to_string();
+        let n = 32_000usize;
+        // 为节省对象写入时间：用 git fast-import 一次性导入两个分支的 32,000 个冲突文件提交（单进程秒级完成）
+        let blob_a = git_with_stdin(dir, &["hash-object", "-w", "--stdin"], b"side A\n");
+        let blob_b = git_with_stdin(dir, &["hash-object", "-w", "--stdin"], b"side B\n");
+        assert_ne!(blob_a, blob_b);
+
+        // 直接用 mktree 构造三棵树，避免 32,000 次写工作区文件
+        // 文件名平均约 145 字节，使 32,000 个冲突路径的 -z 输出超过 4MiB（32,000 × ~150B ≈ 4.7MiB）
+        let long_pad = "x".repeat(120);
+        let mk_tree = |content_oid: &str| -> String {
+            let mut s = String::new();
+            for i in 0..n {
+                s.push_str(&format!("100644 blob {content_oid}\tf-{i:05}-{long_pad}.txt\n"));
+            }
+            git_with_stdin(dir, &["mktree"], s.as_bytes())
+        };
+        let tb = mk_tree(&blob_a);
+        // side A 与 side B 需基于同一个 base 分叉：把 side A 与 side B 都写成不同 OID 且父提交为 base
+        let tc = mk_tree(&blob_b);
+        let commit_of = |tree: &str, parent: Option<&str>| -> String {
+            let mut cmd = Command::new("git");
+            cmd.current_dir(dir).args(match parent {
+                Some(p) => vec!["commit-tree", tree, "-p", p, "-m", "side"],
+                None => vec!["commit-tree", tree, "-m", "base"],
+            });
+            #[cfg(target_os = "windows")]
+            cmd.creation_flags(CREATE_NO_WINDOW);
+            let out = cmd.output().unwrap();
+            assert!(out.status.success());
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        let c_base = commit_of(&mk_tree(&git_with_stdin(dir, &["hash-object", "-w", "--stdin"], b"base\n")), None);
+        let c_a = commit_of(&tb, Some(&c_base));
+        let c_b = commit_of(&tc, Some(&c_base));
+
+        // 直接验证 preview_merge_inner（32,000 文件 merge-tree 单次约 30s，不重复跑裸命令）：
+        // 若未被 cap 且 code=1 则 clean 必为 false 且 truncated=false；一旦 cap 命中也绝不能判 clean=true。
+        // 为确保测试真正覆盖 >4MiB 截断分支，要求 truncated=true（32,000 × ~150B ≈ 4.7MiB > 4MiB）。
+        let prev = preview_merge_inner(&p, &c_a, &c_b).unwrap();
+        assert!(!prev.clean, "P1-1 回归：超过 4MiB 的冲突预检绝不能判 clean=true");
+        assert!(prev.truncated, "capped 时必须标记 truncated=true");
+        assert!(!prev.already_up_to_date);
     }
 }

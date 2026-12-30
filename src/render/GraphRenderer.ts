@@ -18,6 +18,8 @@ export interface RenderStats {
   visibleEdges: number
   labelCount: number
   scale: number
+  /** 最近 500ms 内无重绘（画面静止）：HUD 显示「空闲」而非把空转 rAF 间隔当 FPS */
+  idle: boolean
 }
 
 interface LabelSlot {
@@ -109,10 +111,11 @@ export class GraphRenderer {
   }
 
   private lastFrameTs = 0
-  private fpsAcc = 0
-  private fpsFrames = 0
+  private activeFpsAcc = 0
+  private activeFpsFrames = 0
   private fps = 60
   private lastStatsTs = 0
+  private lastDrawTs = 0
   private lastDrawMs = 0
   private lastVisCount = 0
   private lastEdgeCount = 0
@@ -331,31 +334,45 @@ export class GraphRenderer {
     if (!this.running) return
     this.rafId = requestAnimationFrame(this.loop)
 
-    if (this.lastFrameTs > 0) {
-      const dt = ts - this.lastFrameTs
-      this.fpsAcc += dt
-      this.fpsFrames++
-    }
+    // P3-2：每帧轻量检查 devicePixelRatio 变化（纯 DPR 变化 ResizeObserver 不会触发）
+    const curDpr = Math.min(window.devicePixelRatio || 1, 2)
+    if (Math.abs(curDpr - this.dpr) > 0.001) this.resize()
+
+    const needDraw = this.dirtyBase || this.dirtyTop
+    const dt = this.lastFrameTs > 0 ? ts - this.lastFrameTs : 16.7
     this.lastFrameTs = ts
 
-    if (this.dirtyBase) {
+    if (needDraw) {
+      // 口径修正：计时包含 renderBase（含 HTML 标签池更新）+ renderTop 的全部 JS 绘制开销
       const t0 = performance.now()
-      this.renderBase()
+      if (this.dirtyBase) {
+        this.renderBase()
+        this.dirtyBase = false
+      }
+      if (this.dirtyTop) {
+        this.renderTop()
+        this.dirtyTop = false
+      }
       this.lastDrawMs = performance.now() - t0
-      this.dirtyBase = false
-    }
-    if (this.dirtyTop) {
-      this.renderTop()
-      this.dirtyTop = false
+      this.lastDrawTs = ts
+      // 活动帧率按实际发生重绘的相邻帧间隔累计（首帧恢复绘制时不把长时间空闲间隔计入）
+      if (this.lastActiveDrawEnd > 0 && ts - this.lastActiveDrawEnd < 100) {
+        this.activeFpsAcc += dt
+        this.activeFpsFrames++
+      }
+      this.lastActiveDrawEnd = ts
     }
 
     if (ts - this.lastStatsTs > 250) {
-      if (this.fpsAcc > 0) this.fps = Math.round(1000 / (this.fpsAcc / this.fpsFrames))
-      this.fpsAcc = 0
-      this.fpsFrames = 0
+      if (this.activeFpsAcc > 0 && this.activeFpsFrames > 0) {
+        this.fps = Math.round(1000 / (this.activeFpsAcc / this.activeFpsFrames))
+      }
+      this.activeFpsAcc = 0
+      this.activeFpsFrames = 0
       this.lastStatsTs = ts
       this.cb.onStats?.({
-        fps: this.dirtyBase || this.drag.mode !== '' ? this.fps : this.fps,
+        fps: this.fps,
+        idle: ts - this.lastDrawTs > 500,
         drawMs: Math.round(this.lastDrawMs * 100) / 100,
         visibleNodes: this.lastVisCount,
         visibleEdges: this.lastEdgeCount,
@@ -365,19 +382,43 @@ export class GraphRenderer {
     }
   }
 
-  /** 计算当前屏幕可见的候选节点下标列表（仅遍历主轴可见区间） */
+  private lastActiveDrawEnd = 0
+
+  /** 计算当前屏幕可见的候选节点下标列表（主轴候选区间过滤 sx/sy，并补入横向拖拽入视口的偏移节点） */
   private collectVisible(out: number[]): number {
     const st = this.layout
     out.length = 0
     if (!st || st.count === 0) return 0
     const [i0, i1] = visibleCandidateRange(st, this.cam, this.view, 420)
+    const sxMin = -480
+    const sxMax = this.view.width + 480
     const syMin = -60
     const syMax = this.view.height + 60
+    const s = this.cam.scale
+    const cx = this.cam.x
+    const cy = this.cam.y
+    const vw = this.view.width
+    const vh = this.view.height
     for (let i = i0; i <= i1; i++) {
       const n = st.nodes[i]
       if (!n) continue
-      const sy = (n.y - this.cam.y) * this.cam.scale + this.view.height / 2
+      const sx = (n.x - cx) * s + vw / 2
+      if (sx < sxMin || sx > sxMax) continue
+      const sy = (n.y - cy) * s + vh / 2
       if (sy >= syMin && sy <= syMax) out.push(i)
+    }
+    // 拖拽偏移节点数量通常很少：补画被横向拖出原主轴候选区间、但实际已进入视口的节点
+    if (this.offsets.size > 0) {
+      for (const sha of this.offsets.keys()) {
+        const idx = st.bySha.get(sha)
+        if (idx === undefined || (idx >= i0 && idx <= i1)) continue
+        const n = st.nodes[idx]
+        if (!n) continue
+        const sx = (n.x - cx) * s + vw / 2
+        if (sx < sxMin || sx > sxMax) continue
+        const sy = (n.y - cy) * s + vh / 2
+        if (sy >= syMin && sy <= syMax) out.push(idx)
+      }
     }
     return out.length
   }

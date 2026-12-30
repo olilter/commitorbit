@@ -4,9 +4,9 @@
 
     <!-- 悬浮性能 HUD -->
     <div class="cg-hud mono">
-      <span class="hud-item"><i class="dot" :style="{ background: fpsColor }"></i>{{ hud.fps }} FPS</span>
+      <span class="hud-item"><i class="dot" :style="{ background: hud.idle ? '#64748b' : fpsColor }"></i>{{ hud.idle ? '空闲（无重绘）' : `${hud.fps} FPS` }}</span>
       <span class="hud-sep">·</span>
-      <span>绘制 {{ hud.drawMs }}ms</span>
+      <span>最近活动绘制 {{ hud.drawMs }}ms</span>
       <span class="hud-sep">·</span>
       <span>可见节点 {{ hud.visibleNodes.toLocaleString() }} / {{ store.totalLoaded.toLocaleString() }}</span>
       <span class="hud-sep">·</span>
@@ -49,7 +49,7 @@ const stageRef = ref<HTMLDivElement | null>(null)
 let renderer: GraphRenderer | null = null
 
 const hud = reactive<RenderStats>({
-  fps: 60, drawMs: 0, visibleNodes: 0, visibleEdges: 0, labelCount: 0, scale: 1
+  fps: 60, drawMs: 0, visibleNodes: 0, visibleEdges: 0, labelCount: 0, scale: 1, idle: false
 })
 
 const fpsColor = computed(() => (hud.fps >= 50 ? '#2bb8a8' : hud.fps >= 30 ? '#fbbf24' : '#f87171'))
