@@ -236,7 +236,7 @@ E:\commitorbit\
 4. **`tauri.conf.json` 的 `identifier` 不要以 `.app` 结尾**（如 `com.commitorbit.app` 会触发 macOS bundle 扩展名冲突警告，已改为 `com.commitorbit.desktop`）。
 5. **测试仓库提交数假设**：`E:\IDEA\codehub` 本地仓库目前只有 **14 个提交**（不是几百个），`E:\commitorbit` 也只有几个提交。写分页测试断言不要硬编码 `commits.len() == 120` 之类大于实际总量的值（`graph.rs` 测试里已按动态 `page_size` 处理）。
 6. **纯浏览器预览限制**：直接 `npm run dev` 在普通 Chrome 里打开时 `isTauriRuntime()` 为 false，「打开本地仓库」会提示无法调用 Rust 接口（界面已移除模拟压测入口）——这是设计使然，测真实仓库请用 `npm run tauri dev` 或打包后的 EXE。
-   - **本机 `npm run tauri dev` 黑屏坑点（2026-12-31 实测）**：默认环境下 WebView2 渲染进程启动即退出（`EBWebView/Breadcrumbs` 记录 `StartNav1 → FinishNav1 ERR_ABORTED → RenderProcessGone`，伴随 `Memory Pressure: Critical`，此时本机 16GB 内存仅剩约 3GB 可用），页面停在空 `about:blank` 只剩窗口背景色 `#0a0b0d`。在启动命令前加 `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--no-sandbox"`（PowerShell：`$env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--no-sandbox"; npm run tauri dev`；Bash：`WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--no-sandbox" npm run tauri dev`）后渲染进程存活、`PageLoad` 正常，无需改项目配置（仅本地开发调试用，勿写进生产打包配置）。
+   - **本机 WebView2 黑屏坑点（2026-12-31 实测）**：部分 Windows 环境（安全策略/防护软件拦截渲染沙箱）下，WebView2 默认沙箱模式渲染进程启动即退出（`EBWebView/Breadcrumbs` 记录 `StartNav1 → FinishNav1 ERR_ABORTED → RenderProcessGone`，伴随 `Memory Pressure: Critical`，全新用户数据目录亦如此），页面停在空 `about:blank` 只剩窗口背景色 `#0a0b0d`（`tauri dev` 与直接双击 EXE 都会触发）。项目已在 `src-tauri/src/main.rs` 启动时（WebView2 初始化前）对当前进程默认注入 `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--no-sandbox"`（仅影响 CommitOrbit 自身渲染进程，外部已设置该环境变量时不覆盖），因此开发模式与 Release EXE 均可直接启动；不要在其他机器无故删除此保护，除非确认目标环境默认沙箱正常。
 7. **PowerShell 5.1 语法与编码**：
    - 不支持 `&&` 连接命令，用 `;` 分隔并检查 `$LASTEXITCODE`；Bash 工具（Git Bash）则正常支持 `&&`。
    - PowerShell `>` / `Set-Content` 默认可能写 UTF-16 或 GBK，写代码文件一律用 AI 的 Write/Edit 工具，不要用 shell 重定向写源码。
