@@ -1,7 +1,7 @@
 # CommitOrbit（星轨）项目指令（AGENTS.md）
 
 > 本文件是本项目的持久上下文，AI 助手在新对话开始工作前**必须先完整阅读**。
-> 最后更新：2026-12-31（M1/M2/M3/M4 全部完成并全量验收通过：含纯本地分叉归因与冲突行区间重叠归因；原云端 CodeHub 与 Ollama 方案已彻底废弃；第七轮复审 R7-1 已修复：合并预检超时保守降级，Rust 单测 29 项；**第八轮复审完全签收、R7-1 关闭，0 个待修缺陷，项目处于可交付状态**）。
+> 最后更新：2026-12-31（M1/M2/M3/M4 已交付；**M5 星轨内提交工作台已按 `docs/PLAN-M5-COMMIT.md` 落地**：工作区文件级状态、暂存/取消暂存、`commit -F -` 提交、可撤销提交（update-ref CAS），Rust 单测 46 项、`test:m5` 118 断言全绿；**M5 后的独立复审与交互截图待补充**）。
 > 与用户交流使用中文；用户是本科生（Git 基础尚在系统学习中），涉及 Git 底层概念（如分支指针、merge-base、reflog、CAS update-ref）时多用类比与图示解释。
 > 动手改代码前先核对第八节「已踩过的坑」，避免重复犯错；下一步做什么直接看第十节「下一步路线图」与第十一节「开场白」。
 
@@ -70,6 +70,9 @@ npm run test:m2
 # M4-B 冲突行号区间重叠纯函数测试（含 20 万行栈安全、密集交错性能护栏与降级预算，共 11 用例）
 npm run test:m4
 
+# M5 提交工作台回归：真实 store（F1–F7）+ 真实 CommitWorkbench.vue SSR 断言（F8），共 118 项断言
+npm run test:m5
+
 # Store 级回归（esbuild 打包真实 Pinia store + Mock IPC，验证过期 Diff 丢弃与游标偏移/空页续拉）
 npm run test:regression
 
@@ -79,8 +82,8 @@ $env:Path = "$env:USERPROFILE\.cargo\bin;$env:Path"; cd src-tauri; cargo test --
 
 **修改完成后的最低验收标准**：
 1. `npm run build` 通过（内含 `vue-tsc --noEmit`）。
-2. `npm run test:layout`、`npm run test:m2`、`npm run test:m4`、`npm run test:regression` 通过（加固后实测：10 万布局约 200~230ms，拓扑违例 0，追加 5 万老节点位移 0；`bench-layout.mjs` 设有 2000ms / 3000ms 防退化阈值；gzip 后 JS 约 71.22 kB（第七轮 R7-1 预检超时提示后实测，以 `npm run build` 为准），Worker 分包约 11.21 kB）。
-3. 涉及 Rust 改动时：`cargo test --lib` 通过（第七轮 R7-1 后共 **29 项测试**，全部在 `std::env::temp_dir()` 自建仓或纯函数断言，不依赖 `E:\IDEA\codehub` 等固定路径；R7-1 新增 `merge_preview_timeout_degrades_to_conservative_conflict`（`Duration::ZERO` 使 merge-tree 首次轮询即被终止，确定性覆盖超时降级），`window_fit.rs` 3 项工作区窗口适配测试保留；**`merge_preview_over_4mib_never_reports_clean` 是 26,000 冲突文件的大数据用例，单跑约 60~70 秒、对机器负载敏感**（已瘦身并用 240 秒测试专用超时，本机全量 `cargo test --lib` 约 67 秒），慢机/CI 可单独 `cargo test --lib merge_preview_over_4mib` 复核；cargo 同时只能跑一个，共用 `target` 目录锁，不要并发跑多个 cargo 命令）。`rustfmt`/`clippy` 组件已补装，`cargo clippy --all-targets -- -D warnings` 已 0 警告通过；存量历史代码尚未全仓 `cargo fmt`（避免无关格式化重排污染 diff）。
+2. `npm run test:layout`、`npm run test:m2`、`npm run test:m4`、`npm run test:regression`、`npm run test:m5` 通过（加固后实测：10 万布局约 200~230ms，拓扑违例 0，追加 5 万老节点位移 0；`bench-layout.mjs` 设有 2000ms / 3000ms 防退化阈值；gzip 后 JS 约 75.22 kB（M5 提交工作台后实测，以 `npm run build` 为准），Worker 分包约 11.21 kB）。
+3. 涉及 Rust 改动时：`cargo test --lib` 通过（M5 后共 **46 项测试**，全部在 `std::env::temp_dir()` 自建仓或纯函数断言，不依赖 `E:\IDEA\codehub` 等固定路径；新增 M5 的 R1–R16 与 IPC 往返断言，M5 性能探针为临时测试已移除；本机全量实测约 33~70 秒，取决于机器负载）。`cargo clippy --all-targets -- -D warnings` 必须 0 警告；存量历史代码尚未全仓 `cargo fmt`（避免无关格式化重排污染 diff）。
 
 ---
 
@@ -101,6 +104,13 @@ $env:Path = "$env:USERPROFILE\.cargo\bin;$env:Path"; cd src-tauri; cargo test --
   - **M4-A 分叉归因视图（`src-tauri/src/attribution.rs` + `DivergenceCard.vue`）**：`analyze_divergence(path, a, b)`（只读）返回 `{ aSha, bSha, mergeBaseSha, mergeBaseSubject, aheadShas, behindShas, aheadCount, behindCount, listTruncated }`（`ahead*` 对应参数 A 独有，`behind*` 对应参数 B 独有；`rev-list --count` 给精确计数，`-n 5000` 限制 SHA 列表上限；无共同祖先 unrelated histories 时 `mergeBaseSha` 返回 `null` 由前端解释而非报错）。双选两个真实提交自动触发（不抢占相机），预检卡片也有「分析分叉归因」按钮；归因卡持久显示在右栏预检卡下方（不随单选某个提交而消失），含 merge-base 点击聚焦、两侧独有统计与分批列表（每批 120 条、初始 60 条防 DOM 膨胀）、点击列表项看该提交 Diff。`GraphRenderer.setDivergenceHighlight(aSet, bSet, mergeBaseSha)` 用 O(visible) 画 A 侧孔雀青链路连线+外环、B 侧琥珀连线+外环、共同祖先亮白双环并淡化无关项；与 M3-C 冲突来源高亮互斥（后触发者自动清掉前者）。
   - **M4-B 冲突行级归因（`get_file_conflict_sides` + `src/core/conflict.ts` + `ConflictAttribution.vue`）**：后端 `get_file_conflict_sides(path, base?, target, source, file)` 用 `git --literal-pathspecs diff --no-color --no-ext-diff -U3 -M <mergeBase> <sha> -- <file>` 取两侧 patch（单文件补丁 2MB 截断保护、stdout 12MB 上限、二进制检测）。前端纯函数 `analyzeConflictOverlap(file, targetPatch, sourcePatch, opts)`（`extractEditGroups` 按 CONTEXT 行切分连续 +/- 块得到原文件闭区间或纯插入点 `insertAfter`，判定区间相交 / 插入点落入 `[s,e)` 内部为 `overlap`，插入点在 `s-1` 或 `e` 边界为 `adjacent`；用并查集把共享组或区间相交的强重叠对合并去重统计）返回 `overlaps`（含模板化中文 `summary` 与 `approxMergedLine` 估算合并后行号）、`adjacent`、`targetHighlight`/`sourceHighlight` 与 `headline`。预检卡冲突文件列表改为可点击行（点文件即做行级归因并自动加宽右栏），双栏复用 `DiffViewer.vue` 新增的 `compact`、`highlightOldRanges`/`highlightNewRanges`、`jumpTarget` props 渲染左右两侧改动，点击「跳到目标侧/源侧对应行」平滑滚动并高亮目标代码行。
 
+- **M5 已完成（2026-12-31，按 `docs/PLAN-M5-COMMIT.md` 全部任务 T1–T11 落地；独立复审待补）**：
+  - **后端**：`git_cli.rs` 新增 `WorktreeChange` / `WorktreeChanges` / `parse_status_z`（`-z` 下 `R  new\0old\0` 配对）/ `is_head_unborn` / `worktree_changes_inner`（4MiB 截断、capped 非零退出放行）；`ops.rs` 新增 `run_git_ops_with_stdin`（提交信息走 stdin 线程写管道）、路径校验 `validate_worktree_path`、`with_open_session`（会话守卫 + `op_lock` 串行）、`stage_paths_inner` / `unstage_paths_inner` / `stage_all_inner` / `unstage_all_inner`（`--literal-pathspecs`、unborn 回退 `rm --cached`）、`repo_in_merge_state`、`commit_stats`、`first_parent_matches`、`commit_worktree_inner`（60s `COMMIT_TIMEOUT`；错误码 `EMPTY_MESSAGE` / `MESSAGE_TOO_LONG` / `REPO_IN_MERGE_STATE` / `NOTHING_STAGED` / `IDENTITY_MISSING` / `COMMIT_FAILED` / `INDEX_LOCKED` / `SESSION_NOT_FOUND`；成功后 `HEAD^1` 与分支快照校验才压 `UndoEntry(kind="commit")`）；Undo 支持 `kind="commit"`：`validate_internal_ref_name` 放行 `"HEAD"`、`apply_snapshot_undo` 对 `"HEAD"` 走 `update-ref --no-deref HEAD <old> <new>`。新增 6 个 IPC 命令并在 `lib.rs` 注册。
+  - **前端**：`src/core/commit.ts`（暂存判定、状态徽标、200 行折叠、提交信息校验）；`services/git.ts` 6 个封装；`stores/graph.ts` 新增 `worktreeChanges` / `commitMessage`（按仓库路径草稿 `commitDrafts`、刷新不清空、切仓库保存旧草稿恢复新草稿）/ `commitBusy` / `commitNotice` / `commitError` / `commitPreview` / `stagedCount` / `recentSubjects` 与 `loadWorktreeChanges` / `loadCommitPreview` / `toggleStage` / `stageAll` / `unstageAll` / `submitCommit`；选中 `WORKTREE_SHA` 才加载列表；`App.vue` 在工作区节点渲染 `CommitWorkbench.vue`（压测/非 local 模式仅保留只读 Diff），原三档工作区 Diff 收进 `<details>` 折叠区，`panelWide` 在工作台选中时自动加宽，Undo tooltip 直接显示 `提交 "…"` 标签。
+  - **测试**：Rust 46 项全绿（M5 新增 R1–R16 共 17 项 + IPC 往返 `>= 3` 处断言）；`npm run test:m5` 118 断言全绿；`test:layout` / `test:m2` / `test:m4` / `test:regression` / `typecheck` / `build` / `clippy` 全绿；Release EXE 已重建（16:33，约 14.32MB）并做 6 秒启动烟雾验证未崩溃。
+  - **T10 实测（Release 模式临时探针，100,000 提交线性仓库）**：打开/`reload_info` ≈ 689ms；`get_worktree_changes` ≈ 69ms；`stage_paths`（含会话重载）≈ 784ms；`commit_worktree_inner`（含 `git commit -F -` 与 `reload_info`）≈ 965ms（<1s）；`undo_last_inner` ≈ 248ms。旧节点零位移与 5 万已加载前缀快路径由 `test:m2` / `test:layout` / `test:regression` 断言保障。
+  - **未完成/待补**：M5 后的独立复审（沿用前八轮只读复审流程）；README 交互截图（本次未做 GUI 自动化截图，沿用现有 overview 截图）；远端同步（本地新增提交尚未 push，远端 main 为 `5720eac` / 本地因时区规范化 SHA 不同，同步前需按 README/历史做法对齐基准，勿 `push --force`）。
+
 ---
 
 ## 五、目录结构与核心模块契约
@@ -113,6 +123,7 @@ E:\commitorbit\
 │   ├── bench-layout.mjs       # 10 万布局性能与不变量测试脚本（npm run test:layout）
 │   ├── test-m2.mjs            # M2 前插合并/泳道保持/镜头补偿/Diff 解析测试（npm run test:m2）
 │   ├── test-m4.mjs            # M4-B 行号区间重叠纯函数测试（npm run test:m4）
+│   ├── test-m5.mjs            # M5 提交工作台回归（npm run test:m5）：真实 store F1–F7 + CommitWorkbench.vue SSR F8
 │   └── test-regression.mjs    # Store 级回归（8 组）：过期 Diff、前缀增量游标/空页、截断刷新(NEW-1)、清空 loading(NEW-2)、兜底拓扑(NEW-3)、非前缀交错刷新(NEW-4)、5 万已加载前缀快路径(R4-1/2/3)、分支来回切换泳道稳定性
 ├── src-tauri/
 │   ├── Cargo.toml             # crate-type 含 staticlib/cdylib/rlib，lib 名 commitorbit_lib
@@ -136,6 +147,7 @@ E:\commitorbit\
     │   ├── refresh.ts         # WORKTREE_SHA、虚拟提交合成、composeDisplayCommits、buildLaneHints 等纯函数
     │   ├── diff.ts            # parseUnifiedHunks 纯函数解析 hunk / 双行号
     │   ├── conflict.ts        # M4-B 纯函数 extractEditGroups + analyzeConflictOverlap（包络扫描线+预算降级）
+    │   ├── commit.ts          # M5 提交工作台纯函数（isStagedChange、状态徽标文案/色档、200 行折叠、提交信息校验）
     │   ├── viewport.ts        # 相机/屏幕世界坐标换算、可见候选区间、视口裁剪
     │   └── benchmark.ts       # 确定性 10 万/15 万模拟数据生成器（仅供 scripts/bench-layout.mjs 性能基准使用，应用界面已移除压测入口）
     ├── workers/
@@ -150,10 +162,11 @@ E:\commitorbit\
         ├── BranchPanel.vue    # M3-A 顶栏分支/标签面板（本地分支列表切换、新建分支/tag、游离 HEAD 检出）
         ├── PrecheckList.vue   # 合并预检卡片（冲突来源高亮、分叉归因按钮、可点击冲突文件列表）
         ├── DivergenceCard.vue # M4-A 分叉归因卡（merge-base 聚焦、A/B 独有统计与分批列表）
-        └── ConflictAttribution.vue # M4-B 行级归因卡（模板说明、双栏 DiffViewer、点击跳转重叠代码行）
+        ├── ConflictAttribution.vue # M4-B 行级归因卡（模板说明、双栏 DiffViewer、点击跳转重叠代码行）
+        └── CommitWorkbench.vue    # M5 提交工作台（文件列表勾选暂存、状态徽标 +N −M、提交信息 datalist 联想与 Ctrl+Enter、本次提交预览 DiffViewer、按钮禁用态与内联错误/成功提示）
 ```
 
-### 5.1 Rust IPC 命令与数据契约（`src-tauri/src/graph.rs`）
+### 5.1 Rust IPC 命令与数据契约（`src-tauri/src/graph.rs`，含 M5 新增命令）
 
 所有 Rust 返回 struct 都带 `#[serde(rename_all = "camelCase")]`，前端直接拿到 camelCase 字段：
 
@@ -166,6 +179,12 @@ E:\commitorbit\
 | `get_commit_diff` | `{ path, sha }` | `Promise<DiffResult>` | 单提交相对第一父（初始提交对空树）的行级 diff |
 | `compare_commits` | `{ path, base, head, threeDot }` | `Promise<DiffResult>` | `threeDot: true` 时先算 merge-base 再 diff 到 head，返回 `mergeBase` |
 | `get_worktree_overview` | `{ path }` | `Promise<WorktreeOverview>` | `git status --porcelain=v1 -z --untracked-files=normal`（不递归未跟踪大目录）：`{ hasChanges, staged, unstaged, untracked, untrackedPaths, truncated }`（`truncated=true` 表示 status 超 4MiB 截断，此时被 kill 的非零退出码在 `capped=true` 时放行并返回 Ok 部分结果，计数仅为下限，UI 已提示「已截断」） |
+| `get_worktree_changes` | `{ path }` | `Promise<WorktreeChanges>` | **M5** `git status --porcelain=v1 -z --untracked-files=all` 文件级解析：`{ entries: { path, oldPath, indexStatus, worktreeStatus }[], truncated, headUnborn }`；`R/C` 条目按 `XY new\0old\0` 只产出一条并带 `oldPath`；4MiB 截断 `truncated=true`（capped 非零退出放行）；空仓库 `headUnborn=true` |
+| `stage_paths` | `{ path, paths }` | `Promise<UpdateResult>` | **M5** 逐路径 `git --literal-pathspecs add -- <path>`；空数组/空串/NUL/绝对路径/含 `..` 段 → `INVALID_PATH` 且不启动任何 git；返回 `{ info, changes }`（最新 RepoInfo + 最新文件列表） |
+| `unstage_paths` | `{ path, paths }` | `Promise<UpdateResult>` | **M5** `git --literal-pathspecs restore --staged -- <path>`；`headUnborn=true` 回退 `git rm --cached -q -- <path>`（工作区文件保留） |
+| `stage_all` | `{ path }` | `Promise<UpdateResult>` | **M5** `git --literal-pathspecs add -A`（尊重 `.gitignore`，不受文件列表截断影响） |
+| `unstage_all` | `{ path }` | `Promise<UpdateResult>` | **M5** `git --literal-pathspecs restore --staged -- .`；unborn 回退 `git rm -r --cached -q -- .`（空 index 的 `did not match any files` 视为无事可做） |
+| `commit_worktree` | `{ path, message }` | `Promise<CommitDone>` | **M5** `git commit -F -`（信息走 stdin 新执行器 `run_git_ops_with_stdin`，60s `COMMIT_TIMEOUT`，绝不跳过 hooks、不 amend、不 force）；成功返回 `{ info, oid, subject, files, insertions, deletions, note? }`；错误码 `EMPTY_MESSAGE` / `MESSAGE_TOO_LONG`（>4000 字符或含 NUL）/ `REPO_IN_MERGE_STATE`（`MERGE_HEAD`、`rebase-merge/`、`rebase-apply/`、`CHERRY_PICK_HEAD`）/ `NOTHING_STAGED` / `IDENTITY_MISSING` / `COMMIT_FAILED`（透传 hook stderr）/ `COMMIT_TIMEOUT` / `INDEX_LOCKED` / `SESSION_NOT_FOUND`；成功压入 `UndoEntry(kind="commit")`，若提交后 `HEAD^1` 或当前分支与提交前快照不一致（外部并发）则不登记并附 `note` |
 | `get_worktree_diff` | `{ path, scope }` | `Promise<DiffResult>` | `scope: 'all' \| 'unstaged' \| 'staged'`（分别对应 diff HEAD、diff、diff --cached） |
 | `get_stash_diff` | `{ path, sha }` | `Promise<DiffResult>` | `sha` 传真实 stash commit OID（或 `stash@{0}`），对第一父 diff |
 | `preview_merge` | `{ path, target, source }` | `Promise<MergePreview>` | 把 source 合入 target 的内存演练（不取反！target=ours/合入目标）；返回 `{ clean, alreadyUpToDate, conflictCount, conflictFiles(前200), truncated, sourceSha, targetSha, mergeBase, note? }`（`truncated=true` 表示超 4MiB 截断或 merge-tree 超时保守降级，`clean` 强制 false；R7-1：超时降级时 `conflictFiles=[]`、`note` 给出「预检超时…保守按存在冲突处理」说明，正常结果不序列化 `note`） |
@@ -185,6 +204,7 @@ E:\commitorbit\
 - `CompactCommit` 新增可选 `virtual?: 'worktree' | 'stash'`（伪 sha：`UNCOMMITTED` 或 `STASH-...`，都不是 40 位 hex）和 `refs?: string[]`（标签池显示的额外文本，如 `stash@{0}`）。
 - `DiffResult`: `{ files: DiffFile[], totalFiles, additions, deletions, truncated, baseLabel, headLabel, mergeBase, untrackedFiles }`；`DiffFile` 含 `{ path, oldPath, changeType, additions, deletions, isBinary, patch, truncated }`（`patch` 从第一个 `@@` 开始，前端用 `parseUnifiedHunks` 解析）。
 - `RelationLink`: `{ sourceSha, targetSha, label, status: 'open'|'reviewing'|'conflict'|'clean', kind?: 'compare'|'merge'|'pr', conflictFiles?, detailHint? }`。
+- **M5 结构**：`WorktreeChange { path, oldPath: Option<String>, indexStatus, worktreeStatus }`（porcelain v1 XY 两字符；`isStagedChange` = X 非空格且非 `?`/`!`）；`WorktreeChanges { entries, truncated, headUnborn }`；`UpdateResult { info: RepoInfo, changes: WorktreeChanges }`；`CommitDone { info, oid, subject, files, insertions, deletions, note? }`（`note` 仅在外部并发竞态时序列化）。`UndoEntry.kind` 新增 `"commit"`，`changes[0]` 为 `refs/heads/<branch>`（detached 时为 `"HEAD"`，`old_oid: None` 表示根提交）。
 
 新增 Tauri 命令时：在 `graph.rs`（或新模块）加 `#[tauri::command]` → 在 `src-tauri/src/lib.rs` 的 `invoke_handler!` 注册 → 在 `src/services/git.ts` 加前端封装 → 若涉及文件系统写入/新插件，同步检查 `capabilities/default.json` 权限。
 
@@ -287,7 +307,15 @@ E:\commitorbit\
 16. **R8 复审签收与交付收尾（后续不得回退）**：
     - 第八轮只读复审完全签收：R7-1a~R7-1e 全部通过，Rust 单测 29/29、前端独立断言 26/26、`typecheck` / `test:layout` / `test:m2` / `test:m4` / `test:regression` / `build` / `clippy` 全绿，0 个 P1/P2/P3 待修缺陷。观察项 O-1（降级保留 `already_up_to_date`）、O-2（unrelated-histories 重试超时无独立单测）、O-3（生产 90s 超时取舍）均为有意行为，**无需改动**。
     - `.workbuddy/`（工作日志目录）已加入 `.gitignore`，属于会话/代理工作数据而非项目代码；不要提交或依赖它。
-    - 交付基线为 `main` 的 `66a9d10`，最终 Release EXE 必须基于该提交重新构建（`npm run exe:release`，会先跑 `npm run build`），不要交付早于该提交的旧 EXE。
+    - 交付基线为 `main` 的 `66a9d10`，最终 Release EXE 必须基于该提交重新构建（`npm run exe:release`，会先跑 `npm run build`），不要交付早于该提交的旧 EXE。M5 后 Release EXE 已基于 M5 提交重建（见第四节当前进度），后续改动仍需保持「EXE 晚于最后一次代码提交」。
+17. **M5 提交写操作契约（后续改动不得回退）**：
+    - **提交只增历史、不重写历史；任何路径都不碰工作区文件内容**：`commit_worktree` 仅调用 `git commit -F -`（信息走 stdin，不跳过 `pre-commit`/`commit-msg` 等任何 hooks，不加 `--no-verify`、不做 `--amend`、不 force），错误透传 stderr（去 ANSI、截 4000 字）。禁止加入 amend / 丢弃改动 / `reset --hard` / 交互式 rebase / push-pull / AI 生成提交信息（非目标）。
+    - **撤销提交只用 `git update-ref` CAS，不用 `reset`**：分支走 `update-ref refs/heads/x <old> <new>`；detached 场景 `ref_full_name == "HEAD"` 必须走 `update-ref --no-deref HEAD <old> <new>`（普通 `update-ref HEAD` 会顺着符号引用误动分支）；根提交（`old_oid = None`）走 `update-ref -d <ref> <new>` 删除分支回到 unborn，index 保留暂存；CAS 冲突返回 `CAS_CONFLICT` 并将过期条目移出栈（外部新提交绝不回退），`HEAD_DRIFTED`/`UNDO_EMPTY`/`UNDO_CONFLICT` 语义沿用。提交后须校验 `HEAD^1`（根提交无父）与当前 HEAD 分支均与提交前快照一致才压撤销条目，否则只返回 `note` 不登记。
+    - **写操作仅限已打开的本地真实仓库会话**：`stage_paths`/`unstage_paths`/`stage_all`/`unstage_all`/`commit_worktree`/`undo_last` 均先过 `with_open_session`（`require_open_session` + `op_lock` 串行），压测模式/未打开仓库返回 `SESSION_NOT_FOUND` 且不启动 git 子进程。
+    - **路径与参数注入防护**：文件路径先过 `validate_worktree_path`（空、NUL、绝对路径、`..` 段返回 `INVALID_PATH` 且不启动任何 git）；通过校验的路径一律放 `--` 之后并加全局 `--literal-pathspecs` 按字面匹配（`a[1].txt` 不得吞掉 `a1.txt`、`-dash.txt` 不被当选项、`:(top)` 不被当魔法路径）；`stage_paths` 空数组直接拒绝。注意 Windows 文件名不允许 `*` 与 `:`，测试夹具用 `a[1].txt` / `a1.txt` / `-dash.txt` / 空格 / 中文 / 括号验证字面语义，`*` 与 `:(top)` 仅能在 `validate_worktree_path` 纯函数层断言放行。
+    - **Windows 实测要点**：`git rm -r --cached -q -- .` 在空 index 会以 128 报 `pathspec '.' did not match any files`（unborn 全部取消暂存必须容忍）；`git commit -F -` 对 `-F` 默认 cleanup=whitespace，多行正文逐字保留；Git for Windows 会直接执行 `.git/hooks/pre-commit`（无需 chmod +x，测试已实证）；`git update-ref -d refs/heads/<当前分支> <oid>` 允许删除当前分支并回到 unborn；`git diff --cached --quiet` 在 unborn HEAD 下可正常工作（有暂存返回 1、无返回 0）。
+    - **前端提交工作台契约**：`worktreeChanges` 只在选中 `UNCOMMITTED`（或写操作后）加载，选中真实提交不触发 `get_worktree_changes`；勾选暂存是**非乐观更新**（以后端返回的 `changes` 覆盖，失败保持原状并展示 `commitError`）；`commitMessage` 草稿按仓库路径存 `commitDrafts`（Map，非响应式），`performRefresh` 不清空，切仓库才换草稿；提交成功清空草稿、写 `opsNotice`/`commitNotice`（含短 sha + subject）、走现有前缀增量刷新并保留 `UNCOMMITTED` 选区；失败保留草稿与暂存态且**不触发刷新**（避免选区跳变）；`commitBusy`/`opsBusy` 在入口同步置位，连点只发一次请求；文件列表最多渲染 200 行（`COMMIT_MAX_ROWS`）并提示「还有 N 项未显示」；`App.vue` 中 `mode !== 'local'` 只渲染只读 Diff，不渲染提交入口。
+    - **测试脚本注意**：`scripts/test-m5.mjs` 复用 `@vue/compiler-sfc`（`compileScript` inlineTemplate）+ `vue/server-renderer` 在 Node 内 SSR 真实 `CommitWorkbench.vue`（esbuild 自定义 `.vue` 插件），修改 store 新增的 `services/git` 导入时须同步更新 `scripts/test-regression.mjs` 与 `scripts/test-m5.mjs` 的 `GIT_EXPORTS` 列表，否则 esbuild 打包报缺导出。
 
 ---
 
@@ -309,9 +337,13 @@ E:\commitorbit\
 
 ---
 
-## 十、路线图状态（M1 → M2 → M3 → M4 已全部完成）
+## 十、路线图状态（M1 → M5 已全部完成；M5 独立复审待补）
 
-> **当前状态（2026-12-31）**：M1、M2、M3（A/B/C）与 **M4（A 分叉归因视图 / B 冲突行级归因）均已全部完成并通过全量验收**，七轮审查问题全部闭环，第八轮复审完全签收（0 待修缺陷，交付基线 `66a9d10`）。下文 M3、M4 小节保留作设计契约参考；后续仅做第十节末尾「非阻塞可优化项」或用户新提的需求。若用户要求提交基线，先确认再把变更 commit 为简洁英文 commit。
+> **当前状态（2026-12-31）**：M1、M2、M3（A/B/C）、**M4（A 分叉归因视图 / B 冲突行级归因）** 与 **M5（星轨内提交工作台，按 `docs/PLAN-M5-COMMIT.md`）** 均已实现并通过自动化验收，前八轮复审问题全部闭环（第八轮完全签收，交付基线 `66a9d10`，收尾 `4da1580`，其后为 M5 计划文档与实现提交）。**注意**：原 `PLAN-M5-COMMIT.md` §7 中提到的基线 `6b8c709` 为文档落盘时的本地 main 头，M5 实施提交在其后；本地尚未 push 到 GitHub 远端（本机 HTTPS 直连受限，历史上传走 Git Data API，远端 main 与本地因时区规范化 SHA 不同但文件树一致）。下文 M3、M4 小节保留作设计契约参考；若用户要求提交基线，先确认再把变更 commit 为简洁英文 commit。M5 落地后的独立复审（沿用前八轮只读复审流程）与 README 交互截图是当前唯一待补事项。
+
+### M5 星轨内提交（已完成，设计任务书见 `docs/PLAN-M5-COMMIT.md`）
+- 范围：`UNCOMMITTED` 节点 → 提交工作台（勾选暂存 → 本次提交预览 → 填写信息 → 提交 → 星轨生长新节点 → 可安全撤销）。明确**不做**：`--amend`、`--no-verify`/跳过 hooks、丢弃改动、`reset --hard`、交互式 rebase、push/pull、AI 生成提交信息。
+- 接口、错误码、Undo 记录与测试点（R1–R16 / F1–F8）以 `docs/PLAN-M5-COMMIT.md` 为准；实现与实测见 README「M5 里程碑」、`docs/TEST_REPORT.md` 与上方第八节第 17 条契约。
 
 ### 0. 历史说明：M3 开工前准备动作（已执行完毕，存档备查）
 

@@ -1,10 +1,10 @@
 # CommitOrbit（星轨）测试与验收报告
 
-> **评估基线**：`main` @ `66a9d10`（R7-1 修复提交；收尾文档提交为 `4da1580`）
+> **评估基线**：M5 实现提交 `901ef19`（计划文档 `8029414`、后端 `52569ea`、前端与回归 `901ef19`，其上为本文档提交）；M1–M4 交付基线 `66a9d10`（收尾 `4da1580`）
 > **评估日期**：2026-12-31
-> **最终结论**：M1 → M2 → M3 → M4 四个里程碑全部实现，八轮独立代码审查全部闭环；**第八轮复审完全签收，0 个待修缺陷（P1/P2/P3），项目处于可交付状态**。
+> **最终结论**：M1 → M5 五个里程碑全部实现（M5 为「星轨内提交工作台」，按 `docs/PLAN-M5-COMMIT.md` T1–T11 落地）；自动化验收全绿（Rust 46 项单测、`test:m5` 118 项断言、`test:regression` 8 组、`test:m2` 9 组、`test:m4` 11 项、`test:layout`、`typecheck`、`build`、`clippy` 0 警告、Release 打包）；**M5 后的独立复审（沿用前八轮只读复审流程）与 GUI 交互截图待补**。
 
-本报告汇总项目的自动化测试基线、关键性能实测、专项边界验证与八轮代码审查的完整闭环记录。八轮审查均为**只读独立复审**：不修改业务源码，所有写仓库型验证都在系统临时目录的隔离仓库中执行，不触碰真实项目仓库；每轮报告原文存档在 [`docs/reviews/`](reviews/)。
+本报告汇总项目的自动化测试基线、关键性能实测、专项边界验证与代码审查闭环记录。前八轮审查均为**只读独立复审**：不修改业务源码，所有写仓库型验证都在系统临时目录的隔离仓库中执行，不触碰真实项目仓库；每轮报告原文存档在 [`docs/reviews/`](reviews/)。M5 功能验证以本仓库自动化套件（R1–R16 / F1–F8）为准，独立复审待进行。
 
 ---
 
@@ -12,8 +12,9 @@
 
 | 层级 | 覆盖内容 | 载体 |
 |---|---|---|
-| Rust 单元 / IPC 测试 | 拓扑分页与游标越界保护、Diff 精确 numstat 与 `---` 内容行、三点对比 merge-base 退出码语义、刷新截断 / 前缀 / 非截断交错 headPage 合同、工作区超限截断、合并预检 4MiB 截断与超时保守降级、M3 写操作与 Undo CAS / 外部 HEAD 漂移、M4 分叉归因、窗口工作区适配、Tauri mock runtime IPC 序列化 + 外部 git 提交触发 `repo-changed` | `cargo test --lib`（29 项，全部在 `%TEMP%` 自建仓库） |
+| Rust 单元 / IPC 测试 | 拓扑分页与游标越界保护、Diff 精确 numstat 与 `---` 内容行、三点对比 merge-base 退出码语义、刷新截断 / 前缀 / 非截断交错 headPage 合同、工作区超限截断、合并预检 4MiB 截断与超时保守降级、M3 写操作与 Undo CAS / 外部 HEAD 漂移、M4 分叉归因、**M5 工作区文件状态解析 / 暂存与取消暂存 / 提交校验与 hook 失败 / 提交撤销（分支 CAS、unborn、detached `--no-deref`、外部提交 CAS 冲突）**、窗口工作区适配、Tauri mock runtime IPC 序列化（含 M5 参数往返）+ 外部 git 提交触发 `repo-changed` | `cargo test --lib`（**46 项**，全部在 `%TEMP%` 自建仓库） |
 | 前端回归 | 真实 Pinia store + Mock IPC：Diff 竞态、纯前缀增量游标 / 空页、截断刷新（>2000）、非前缀交错刷新、`clearSelection` 复位 loading、兜底拓扑、5 万已加载前缀快路径、分支来回切换泳道稳定性 | `npm run test:regression`（8 组） |
+| M5 提交工作台回归 | 真实 Pinia store + Mock IPC（F1–F7）：仅在选中 UNCOMMITTED 加载、勾选暂存非乐观、草稿跨刷新保留/切仓库清空、提交成功前缀刷新与 Undo、提交失败保留草稿、禁用态与连点防抖、撤销后 UNCOMMITTED 复原；真实 `CommitWorkbench.vue` SSR（F8）：空态/错误条/截断/200 行折叠/禁用态/datalist/预览 | `npm run test:m5`（**118 项断言**） |
 | 布局算法压测 | 15 万节点生成 / 布局耗时、追加 5 万节点老节点零位移、严格拓扑违例检查、最大泳道数 | `npm run test:layout` |
 | M2 功能回归 | 严格拓扑、虚拟节点、镜头补偿屏幕零位移、泳道提示、拖拽偏移、横向星轨默认取景与 resize 相机锚定、Diff hunk 解析等 9 组 | `npm run test:m2` |
 | M4 功能回归 | 行号区间重叠归因、20 万行大补丁栈安全、密集交错性能护栏、降级预算等 11 项 | `npm run test:m4` |
@@ -22,22 +23,22 @@
 
 ---
 
-## 二、最新验收实测结果（第八轮复审，基线 `66a9d10`）
+## 二、最新验收实测结果（M5 落地，基线 `901ef19`）
 
 | 检查项 | 命令 / 手段 | 结果 | 关键数据 |
 |---|---|---|---|
 | 类型检查 | `npm run typecheck`（vue-tsc） | ✅ 通过 | 退出码 0 |
-| 布局基准 | `npm run test:layout` | ✅ 通过 | count=150,000，layoutMs=226.3；追加 5 万=345.1ms；拓扑违例 0；老节点位移 0；maxLane=16 |
+| 布局基准 | `npm run test:layout` | ✅ 通过 | count=150,000，layoutMs=206.2；追加 5 万=369ms；拓扑违例 0；老节点位移 0；maxLane=16 |
 | M2 回归 | `npm run test:m2` | ✅ 通过 | `ok:true`，9 组（strict-topology … orbit-camera-framing、diff-hunks） |
 | M4 回归 | `npm run test:m4` | ✅ 通过 | `ok:true`，cases=11 |
-| 回归测试 | `npm run test:regression` | ✅ 通过 | `ok:true`，8 组；5 万已加载前缀快路径 headPage=2000、载荷 314.0 KiB、刷新 156.7~169.4ms |
-| 生产构建 | `npm run build` | ✅ 通过 | `index-*.js` 195.83 kB → gzip **71.22 kB**；`conflict.worker` gzip 11.21 kB |
-| Rust 单测 | `cargo test --lib` | ✅ 通过 | **29 passed / 0 failed**，66.37s（4MiB 合并预检大数据用例一次通过，单跑约 60~70 秒） |
+| 回归测试 | `npm run test:regression` | ✅ 通过 | `ok:true`，8 组；5 万已加载前缀快路径 headPage=2000、载荷 314.0 KiB、刷新约 157~171ms |
+| **M5 提交工作台回归** | `npm run test:m5` | ✅ 通过 | `ok:true`，**118 项断言**（store F1–F7 + 真实 `CommitWorkbench.vue` SSR F8） |
+| 生产构建 | `npm run build` | ✅ 通过 | `index-*.js` 208.88 kB → gzip **75.22 kB**；`conflict.worker` gzip 11.21 kB；CSS gzip 7.00 kB |
+| Rust 单测 | `cargo test --lib` | ✅ 通过 | **46 passed / 0 failed**（M5 新增 17 项 R1–R16；全量实测 32.58s，机器负载敏感） |
 | 静态检查 | `cargo clippy --all-targets -- -D warnings` | ✅ 通过 | 0 警告 |
-| 格式化 | `cargo fmt --check` | ⚠️ 已知存量 | 6 个存量文件存在格式漂移（非功能问题，不影响交付） |
-| Release 打包 | `npm run exe:release` | ✅ 通过 | 产出 `src-tauri/target/release/commitorbit.exe`（约 14.06 MB，内嵌前端 dist） |
-| 独立前端断言 | 真实 `src/stores/graph.ts`（仅 mock `services/git`）+ 真实 `PrecheckList.vue` SSR | ✅ 通过 | 26/26 PASS（store 13 + SSR 13） |
-| 独立后端验证 | 单测注入超时 + 真实 IPC 复测 | ✅ 通过 | 超时降级 `clean=false / truncated=true / conflictFiles=[] / note 有说明 / merge_base 保留`；非法 rev 等真实错误仍返回 Err |
+| 格式化 | `cargo fmt --check` | ⚠️ 已知存量 | 存量文件存在格式漂移（非功能问题，沿用不整仓格式化策略） |
+| Release 打包 | `npm run exe:release` | ✅ 通过 | 产出 `src-tauri/target/release/commitorbit.exe`（**14,320,128 字节**，16:33 构建，内嵌前端 dist）；6 秒启动烟雾运行未崩溃 |
+| 独立前端断言 | 真实 `src/stores/graph.ts`（仅 mock `services/git`）+ 真实 `PrecheckList.vue` SSR（R8 历史记录） | ✅ 通过 | 26/26 PASS（store 13 + SSR 13） |
 
 ---
 
@@ -53,6 +54,7 @@
 | 合并预检 32,000 冲突文件（>4MiB） | `clean=false, truncated=true`，不再误判干净 | `run_git_capped` 保留真实退出码与截断标记 |
 | 合并预检 `merge-tree` 超 90 秒 | 保守降级为冲突（`clean=false, truncated=true, conflictFiles=[], note`） | 绝不误判可干净合并；非法引用等真实错误仍报错 |
 | 磁盘 / UI 主线程保护 | 大数据 IO 走 `spawn_blocking`；Canvas 仅视口尺寸 × DPR | 不创建超大 Canvas，不把大数组放进 Vue 深响应式 |
+| **M5 100,000 提交仓提交闭环（Release 探针）** | 打开 689ms；`get_worktree_changes` 69ms；`stage_paths` 784ms；`commit_worktree_inner` **965ms**；`undo_last_inner` 248ms | 临时 `--release` 探针测后已移除；`stage`/`commit` 含 `reload_info` 全量骨架重走（与既有分支写操作同口径）；提交 IPC < 1s 达标 |
 
 ---
 
@@ -64,10 +66,68 @@
 - **刷新与分页一致性**：统一按 `addedIsPrefix` 分流——纯前缀走轻量增量快路径；非前缀 / 截断走一致前缀 `headPage` 整体替换，保证不丢新、不丢旧、拓扑 0 违例。
 - **归因可解释性**：「为什么会分叉 / 为什么会冲突」完全基于 Git 原生数据 + 本地确定性算法，不联网、不调用大模型；行级归因仅作辅助参考，是否冲突始终以 `merge-tree` 预检结果为准。
 - **桌面端窗口与渲染**：默认横向星轨保留 72px 顶部留白，窗口 resize 锚定相机；默认窗口按显示器工作区自动缩小居中；Windows WebView2 默认 `--no-sandbox` 回退及其缘由已文档化（仅本进程，加载本地 `dist` + 严格 CSP）。
+- **M5 提交写操作安全**：提交只执行 `git commit -F -`（信息走 stdin），不跳过任何 hooks、不 amend、不 force、不改写工作区文件；错误码 `EMPTY_MESSAGE` / `MESSAGE_TOO_LONG` / `REPO_IN_MERGE_STATE` / `NOTHING_STAGED` / `IDENTITY_MISSING` / `COMMIT_FAILED` / `COMMIT_TIMEOUT` / `INDEX_LOCKED` / `SESSION_NOT_FOUND` 全部结构化返回；撤销提交只用 `git update-ref` CAS（detached 走 `--no-deref HEAD`，根提交走 `update-ref -d`，外部新提交后 CAS 冲突并把过期条目出栈），**绝不用 `reset`**；暂存/取消暂存路径先校验（空/NUL/绝对路径/`..` → `INVALID_PATH` 且不启动 git），再以 `--literal-pathspecs` + `--` 原样传参，特殊文件名不当通配符/选项。
 
 ---
 
-## 五、八轮代码审查闭环记录
+## 四之二、M5 提交工作台专项验证（T1–T11 对照）
+
+### 5.1 后端单测（R1–R16，均已落地为 `cargo test --lib`）
+
+| 编号 | 测试函数（`git_cli.rs` / `ops.rs`） | 断言重点与结果 |
+|---|---|---|
+| R1 | `status_z_parses_plain_and_rename`、`worktree_changes_real_status_rename_unborn_and_truncated` | `M `、` M`、`MM`、`??`、`A `、`D `、`R new\0old`（含工作区侧 ` R`）解析正确且重命名只产出一条；真实仓 rename + 未暂存修改 + 未跟踪；注入小上限返回 `truncated=true` 部分结果；空仓库 `headUnborn=true` ✅ |
+| R2 | `r2_stage_paths_literal_handles_special_names` | 空格/中文/`a[1].txt` 与 `a1.txt`/`-dash.txt`/括号文件名精确暂存且 `a[1].txt` 不误伤 `a1.txt`；`validate_worktree_path` 放行 `*`、`:(top)x`（Windows 文件名限制已记录） ✅ |
+| R3 | `r3_unstage_paths_restores_index` | 暂存后取消恢复 index、工作区字节与 mtime 不变 ✅ |
+| R4 | `r4_stage_all_and_unstage_all_respect_gitignore` | `add -A` 不吞 `.gitignore` 忽略项且包含删除；`unstage_all` 清空暂存、保留工作区删除/新文件 ✅ |
+| R5 | `r5_unstage_on_unborn_head_uses_rm_cached` | 空仓库 stage/unstage/全部取消均走 `rm --cached` 回退，index 清空、文件保留、空 index 的 `did not match any files` 容忍 ✅ |
+| R6 | `r6_stage_rejects_invalid_paths_without_spawning_git` | 空数组、空串、`..\etc`、绝对路径、NUL 均 `INVALID_PATH`，且传入不存在的仓库目录仍返回 `INVALID_PATH`（证明未启动 git 子进程） ✅ |
+| R7 | `r7_commit_requires_nonempty_message` | 空/纯空白 → `EMPTY_MESSAGE`；>4000 字符或 NUL → `MESSAGE_TOO_LONG`；HEAD 不变、栈空、暂存保留 ✅ |
+| R8 | `r8_commit_nothing_staged_is_rejected` | 无暂存 → `NOTHING_STAGED`，无新提交、栈不变 ✅ |
+| R9 | `r9_commit_refused_in_merge_state` | `MERGE_HEAD` / `rebase-merge/` / `rebase-apply/` / `CHERRY_PICK_HEAD` 任一存在 → `REPO_IN_MERGE_STATE`，HEAD 不变；解除后可正常提交 ✅ |
+| R10 | `r10_commit_creates_commit_with_multiline_message` | HEAD 推进、`HEAD^1` 等于旧 HEAD、多行信息逐字保留、`subject`/统计与 `--numstat` 一致；Undo 条目 `kind="commit"`、label `提交 "feat: 多行提交标题"`、快照字段正确、第二次提交 id 递增且 label 截断 40 字符 ✅ |
+| R11 | `r11_commit_hook_failure_preserves_state` | `pre-commit` 返回 1 → `COMMIT_FAILED` 且 stderr/message 含 hook 文本，HEAD 不变、暂存仍在、未压栈 ✅ |
+| R12 | `r12_commit_undo_moves_branch_back_keeping_index_staged` | 撤销后分支/HEAD 指回旧 OID、`diff --cached` 仍列出原文件、工作区字节与 mtime 不变、提交对象可从 `main@{1}` reflog 取到、撤销后可再次提交 ✅ |
+| R13 | `r13_commit_undo_blocked_after_external_commit` | 外部再提交后撤销 → `CAS_CONFLICT`，分支停在外提交，条目出栈，更早条目仍可撤销且不影响外提交 ✅ |
+| R14 | `r14_commit_undo_on_unborn_root_deletes_branch` | 根提交撤销：分支引用消失、HEAD 回到 unborn、index 保留暂存、文件仍在 ✅ |
+| R15 | `r15_commit_undo_in_detached_head_uses_no_deref` | detached 提交撤销：`HEAD` 回旧 OID、仍为游离态、任何分支未移动、改动回暂存 ✅ |
+| R16 | `r16_commit_rejected_without_open_session` + `ipc_tests.rs` | 无会话 commit/stage 均 `SESSION_NOT_FOUND` 且不执行 git；IPC 往返校验 `get_worktree_changes` / `stage_paths` / `unstage_paths` / `stage_all` / `commit_worktree`（camelCase 参数与返回、栈顶 `kind=commit`、`undo_last` 恢复、未打开会话拒绝提交） ✅ |
+
+> 备注：`commit_missing_identity_is_friendly`（原计划可选）未落为单测——跨平台环境变量隔离不稳，`IDENTITY_MISSING` 分支通过代码路径与错误码契约保障，留待独立复审或手工验收复核。
+
+### 5.2 前端回归（F1–F8，`npm run test:m5`，118 项断言全绿）
+
+| 编号 | 用例（`scripts/test-m5.mjs`） | 结果 |
+|---|---|---|
+| F1 | `workbench_loads_only_for_worktree_node`：仅选中 UNCOMMITTED 触发 `get_worktree_changes`；选真实提交不触发；切仓库列表被替换为仓库 2 内容 | ✅ |
+| F2 | `toggle_stage_follows_backend_truth`：请求在途不乐观翻转；成功后以后端 `changes` 覆盖；失败保留原勾选并展示 `commitError`；已暂存条目取消勾选调用 `unstage_paths` | ✅ |
+| F3 | `commit_message_survives_refresh`：`performRefresh(true)` 后草稿与勾选保留；切仓库清空；切回原仓库恢复按路径保存的草稿 | ✅ |
+| F4 | `submit_commit_success_flow`：只调一次 `commit_worktree`；清空输入；`opsNotice`/`commitNotice` 含短 sha + subject；前缀增量（游标 +1、已加载 +1、旧提交不丢、新节点入布局）；选区仍为 `UNCOMMITTED`；Undo 首条 label 为 `提交 "…"`；列表刷新为剩余改动 | ✅ |
+| F5 | `submit_commit_failure_keeps_draft`：`COMMIT_FAILED` / `COMMIT_TIMEOUT` 时草稿、勾选保留，`commitError` 展示后端原因，不触发刷新、选区不跳变 | ✅ |
+| F6 | `commit_button_disabled_states`：空信息 / 无暂存 / `commitBusy` / `mode !== 'local'` 不发 IPC；连点三次只发一次请求且后两次立即返回 null | ✅ |
+| F7 | `undo_after_commit_restores_staged_worktree_view`：`runUndoLast` 调 `undo_last`、重新拉取工作区列表、UNCOMMITTED 节点重新出现、暂存数恢复为 1、提示「已撤销」 | ✅ |
+| F8 | `commit_workbench_ssr_states`：真实 `CommitWorkbench.vue` 服务端渲染断言——未加载/空态文案、错误条与成功提示、截断提示、空仓库提示、230 项仅渲染 200 行 + 「还有 30 项未显示」、四类禁用态与可用态（含 tooltip 原因）、状态徽标与重命名旧→新路径、`+N −M` 与预览 Diff、datalist 去重上限 50 | ✅ |
+
+### 5.3 手工验收清单（§5.3）执行情况
+
+| # | 项目 | 自动化 / 实测证据 | 状态 |
+|---|---|---|---|
+| 1 | 基本闭环（改文件→勾选→预览→Ctrl+Enter→节点生长→提示短 sha） | F4/F8 + R10 + 前缀增量回归 | ✅ 自动化覆盖 |
+| 2 | 部分暂存（改 3 文件只提交 1 个） | F2/F4 + R2/R3 | ✅ 自动化覆盖 |
+| 3 | 中文 / 空格 / 通配符文件名 | R2（`a[1].txt`、`-dash.txt`、中文空格；`*`/`:` 受 Windows 文件系统限制见契约） | ✅ 自动化覆盖 |
+| 4 | hook 拒绝与超时 | R11 实证 `pre-commit exit 1` 透传；`sleep 70` 超时路径由 60s 常量与 `TIMEOUT→COMMIT_TIMEOUT` 映射保障（未真等 70 秒，超时映射另由 `run_git_ops` 既有超时机制复用） | ✅ 拒绝已实证；超时映射代码审查确认 |
+| 5 | 合并中间态阻断 | R9（MERGE_HEAD/rebase-merge/rebase-apply/CHERRY_PICK_HEAD） | ✅ 自动化覆盖 |
+| 6 | 大仓性能（10 万提交、5 万已加载） | Release 探针：commit 965ms、undo 248ms；5 万已加载前缀快路径由 `test:regression` R4-1 断言（载荷 314KiB、不丢旧提交、选区保留）；旧节点零位移由 `test:m2` / `test:layout` 断言 | ✅ 后端/算法侧实测；GUI 帧率未做人工录屏 |
+| 7 | 外部并发 `git add` | F3（watcher 刷新保留草稿）+ F1（写后/刷新重拉列表） | ✅ 自动化覆盖 |
+| 8 | 撤销链（新建分支→提交→撤销×2；外部追加提交后 CAS 冲突出栈） | R12/R13/R14/R15 + F7 | ✅ 自动化覆盖 |
+| 9 | detached HEAD 提交撤销 | R15 | ✅ 自动化覆盖 |
+| 10 | 压测模式无提交入口 | `App.vue` `v-if="store.mode === 'local'"`；F6/F8 非 local 禁用且不发 IPC | ✅ 代码 + SSR 覆盖 |
+
+> **未执行的 GUI 人工步骤**：Release EXE 仅做 6 秒启动烟雾验证（进程持续运行未崩溃），未在本轮进行桌面端逐项点击与交互截图（无 GUI 自动化截图手段）；上述界面行为由真实 SFC SSR + 真实 store 回归覆盖。此两项与 M5 后独立复审一并列为待补事项。
+
+---
+
+## 五、八轮代码审查闭环记录（M1–M4 阶段；M5 独立复审待补）
 
 | 轮次 | 审查基线 | 核心发现 | 闭环结果 | 报告原文 |
 |---|---|---|---|---|
@@ -80,7 +140,7 @@
 | 第七轮 | `cbe99e5` | R6-1~R6-3 在真实 Release EXE 上实证通过；新发现 R7-1（P2：`merge-tree` 超时直接报错、4MiB 用例贴近 90s 临界抖动） | `66a9d10` 超时保守降级 + 确定性单测 + 用例瘦身 | [round7.md](reviews/round7.md) |
 | 第八轮 | `66a9d10` | R7-1a~e 逐项核验全部通过，基线全绿，独立验证 26/26 PASS；**完全签收，0 待修缺陷**；O-1~O-3 无需处理，O-4（`.workbuddy/` 未跟踪）建议处理 | O-4 已通过 `4da1580` 将 `.workbuddy/` 加入 `.gitignore` | [round8.md](reviews/round8.md) |
 
-> 说明：审查过程中关闭的阻断项以 P1/P2 计，最终基线实现 **0 个 P1/P2/P3 待修缺陷**。O-1（降级保留 `already_up_to_date`）、O-2（`--allow-unrelated-histories` 重试超时无独立单测）、O-3（生产 90 秒超时取舍）均为经评审确认的有意行为，记录于 `AGENTS.md` 第 15、16 条契约。
+> 说明：审查过程中关闭的阻断项以 P1/P2 计，最终基线实现 **0 个 P1/P2/P3 待修缺陷**。O-1（降级保留 `already_up_to_date`）、O-2（`--allow-unrelated-histories` 重试超时无独立单测）、O-3（生产 90 秒超时取舍）均为经评审确认的有意行为，记录于 `AGENTS.md` 第 15、16 条契约。**M5（星轨内提交工作台）落地后的独立只读复审尚未进行，待沿用同一流程补充 `docs/reviews/round9.md`。**
 
 ---
 
@@ -95,6 +155,7 @@ npm run build
 npm run test:layout        # 15 万布局耗时 / 严格拓扑 / 追加 5 万零位移
 npm run test:m2            # M2 9 组回归
 npm run test:m4            # M4 11 项归因回归
+npm run test:m5            # M5 提交工作台 118 项断言（真实 store F1–F7 + CommitWorkbench.vue SSR F8）
 npm run test:regression    # 真实 Pinia store 8 组回归
 
 # Rust 单测（先确保 cargo 在 PATH；cargo 相关命令请串行执行）
@@ -119,9 +180,9 @@ npm run exe:release        # 产物：src-tauri/target/release/commitorbit.exe
 
 | 维度 | 结论 |
 |---|---|
-| 功能正确性 | ✅ M1–M4 全部实现；八轮审查问题全部闭环；R7-1 降级语义与真实错误区分经独立验证 |
-| 前端展示与交互 | ✅ 卡片 / 弧线 / 按钮隐藏 / 兜底提示 / 默认取景 / 窗口适配经真实 SSR 与桌面端实测 |
-| 性能与稳定性 | ✅ 15 万节点布局 ~226ms；Release 10 万提交打开 ~0.48s；5 万前缀刷新 ~0.3MB 载荷；大数据用例稳定通过 |
-| 工程化 | ✅ typecheck / layout / m2 / m4 / regression / build / clippy / Release 打包全绿 |
-| 文档一致性 | ✅ README / AGENTS / 本报告实测数据一致 |
-| 待修缺陷 | **0**（P1 / P2 / P3） |
+| 功能正确性 | ✅ M1–M5 全部实现；M5 按 `docs/PLAN-M5-COMMIT.md` 完成工作区文件级状态、暂存/取消暂存、提交与可撤销提交；前八轮审查问题全部闭环 |
+| 前端展示与交互 | ✅ M1–M4 卡片 / 弧线 / 按钮隐藏 / 兜底提示 / 默认取景 / 窗口适配经真实 SSR 与桌面端实测；**M5 提交工作台经真实 `CommitWorkbench.vue` SSR 118 项断言验证（含空态/错误/截断/折叠/禁用态/datalist/预览）** |
+| 性能与稳定性 | ✅ 15 万节点布局 ~206ms；Release 10 万提交打开 ~0.48s（M5 探针 `reload_info` 689ms 含测试环境抖动）；5 万前缀刷新 ~0.3MB 载荷；10 万提交仓提交 IPC 965ms、撤销 248ms |
+| 工程化 | ✅ typecheck / layout / m2 / m4 / m5 / regression / build / clippy / Release 打包全绿（Release EXE 14.32MB，烟雾启动未崩溃） |
+| 文档一致性 | ✅ README / AGENTS / 本报告已同步 M5 实测数据（Rust 46 项、test:m5 118 断言、gzip 75.22 kB）；交互截图待补 |
+| 待修缺陷 | 前八轮审查 0 个未关闭缺陷；**M5 独立复审待进行**（T11 要求，沿用前八轮只读复审流程） |
