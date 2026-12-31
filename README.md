@@ -6,6 +6,10 @@
 
 ![CommitOrbit 界面预览](docs/screenshots/commitorbit-overview.png)
 
+![拖动与缩放实测录屏](docs/screenshots/gui-drag-zoom.gif)
+
+> 拖动 / 缩放实测录屏：`npm run test:gui-perf` 驱动真实 Release EXE、10 万条已加载，68 帧 / 9.4 fps（帧率数据见 [docs/TEST_REPORT.md §三.1](docs/TEST_REPORT.md)）。
+
 ## 技术架构
 
 ```text
@@ -79,6 +83,7 @@ npm run test:m2            # M2 前插合并严格拓扑 / 镜头补偿屏幕零
 npm run test:m4            # M4-B 行号区间重叠 / 20 万行大补丁栈安全 / 密集交错性能护栏 / 降级预算（11 项）
 npm run test:m5            # M5 提交工作台回归：真实 store 流程 F1–F7 + 真实 CommitWorkbench.vue SSR 断言 F8 + 自定义渲染器挂载 F9/F9b + 截断计数 F10（136 项断言）
 npm run test:regression    # 真实打包 Pinia store + Mock IPC（8 组）：Diff 竞态、纯前缀增量游标/空页、截断刷新(>2000)、非前缀交错刷新(NEW-4)、clearSelection 复位 loading、兜底拓扑、5 万已加载前缀快路径(R4-1/2/3)、分支来回切换泳道稳定性
+npm run test:gui-perf      # GUI 拖动/缩放帧率实测与录屏（Release EXE + WebView2 CDP 驱动，自动建 10 万提交夹具；需桌面会话，GIF 另需 Python+Pillow；产出 docs/perf/gui-fps.json 与 docs/screenshots/gui-drag-zoom.gif）
 npm run typecheck          # vue-tsc 类型检查
 npm run build              # 类型检查 + Vite 生产构建（含 conflict.worker 独立分包与 CSP 产物）
 cd src-tauri; $env:Path = "$env:USERPROFILE\.cargo\bin;$env:Path"; cargo test --lib
@@ -96,6 +101,7 @@ cd src-tauri; $env:Path = "$env:USERPROFILE\.cargo\bin;$env:Path"; cargo test --
 
 - **[docs/TEST_REPORT.md](docs/TEST_REPORT.md)**：测试与验收总报告——自动化测试矩阵（Rust 48 项单测、前端 8 组回归 + M5 136 项断言、M2 9 组、M4 11 项、15 万节点布局压测）、最新实测数据（Release 打开 10 万提交 ~0.48s、10 万提交仓提交 IPC ~0.96s、前端 JS gzip 75.25 kB 等）、专项安全边界验证与审查闭环记录。
 - **[docs/reviews/](docs/reviews/)**：十轮独立代码复审报告原文（`round1.md` ~ `round10.md`）。第八轮复审完全签收（0 待修缺陷）；第九轮（M5）指出 2 项 P2（R9-1、R9-2）+ 4 项 P3（R9-3~R9-6），已全部修复（`484eaf8`）并补回归；**第十轮复审完全签收：R9-1~R9-6 全部关闭，0 个新增 P1/P2/P3 待修缺陷，M5 正式关闭**。
+- **[docs/perf/gui-fps.json](docs/perf/gui-fps.json) + [docs/screenshots/gui-drag-zoom.gif](docs/screenshots/gui-drag-zoom.gif)**：GUI 拖动/缩放帧率实测原始数据与录屏（`npm run test:gui-perf`）——10 万条已加载：rAF 基线 ~56 fps、拖动/缩放各段 p95 帧间隔 18.2~18.6 ms、HUD 活动帧率 54~56 fps、每帧 JS 绘制 0.3~0.8 ms（峰值 1.6 ms）、全景 6% 可见节点 ≤99 / 标签 ≤14；含 50,400 与 100,000 条两场景、偶发 0.45~0.5 s 单帧停顿的实测与归因（见 [TEST_REPORT §三.1](docs/TEST_REPORT.md)）。
 
 ## 已实现（M1 里程碑）
 - 三层 Canvas 高性能渲染 + LOD 缩放降级 + 标签池复用
@@ -148,4 +154,4 @@ cd src-tauri; $env:Path = "$env:USERPROFILE\.cargo\bin;$env:Path"; cargo test --
 > **产品原则**：CommitOrbit 始终是**纯本地、零外部服务依赖的轻量单文件桌面工具**（双击 EXE 即用，不要求联网或运行其他服务）。
 > 原「对接 CodeHub 云端 API 拉取 PR」与「接入 Ollama 本地大模型解释冲突」方案已于 2026-12-31 **明确废弃**。「为什么会分叉 / 为什么会冲突」全部改由**确定性本地算法**回答。
 >
-> **截至 2026-12-31，规划中的 M1 → M5 五个里程碑已全部实现**（M5 为星轨内提交工作台：`build` / `test:layout` / `test:m2` / `test:m4` 11 项 / `test:regression` 8 组 / `test:m5` 136 断言 / `cargo test` 48 项 / `clippy` 0 警告全绿；第九轮复审 R9-1~R9-6 已修复（`484eaf8`）；**第十轮独立复审完全签收（R9-1~R9-6 全部关闭、0 个新增待修缺陷，M5 关闭）**；Release EXE 已在全部代码定稿后重建；**仅余 GUI 交互截图待补充**）。前八个阶段的代码审查加固记录如下：M2 之后第二轮复审 NEW-1/2/3 与 R-1/R-2/R-3、第三轮复审 NEW-4/NEW-5/NEW-6、第四轮复审 R4-1~R4-4、第六轮复审 R6-1~R6-3、第七轮复审 R7-1 均已修复并补回归测试；**第八轮复审完全签收，R7-1 关闭**。
+> **截至 2026-12-31，规划中的 M1 → M5 五个里程碑已全部实现**（M5 为星轨内提交工作台：`build` / `test:layout` / `test:m2` / `test:m4` 11 项 / `test:regression` 8 组 / `test:m5` 136 断言 / `cargo test` 48 项 / `clippy` 0 警告全绿；第九轮复审 R9-1~R9-6 已修复（`484eaf8`）；**第十轮独立复审完全签收（R9-1~R9-6 全部关闭、0 个新增待修缺陷，M5 关闭）**；Release EXE 已在全部代码定稿后重建；**GUI 拖动/缩放帧率实测与录屏已补齐**（§三.1、`docs/perf/gui-fps.json`、`docs/screenshots/gui-drag-zoom.gif`））。前八个阶段的代码审查加固记录如下：M2 之后第二轮复审 NEW-1/2/3 与 R-1/R-2/R-3、第三轮复审 NEW-4/NEW-5/NEW-6、第四轮复审 R4-1~R4-4、第六轮复审 R6-1~R6-3、第七轮复审 R7-1 均已修复并补回归测试；**第八轮复审完全签收，R7-1 关闭**。

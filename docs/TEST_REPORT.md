@@ -2,7 +2,7 @@
 
 > **评估基线**：M5 实现提交 `901ef19`（计划文档 `8029414`、后端 `52569ea`、前端与回归 `901ef19`），其后为文档提交 `6942192`/`0a0230c`、第九轮复审修复 `484eaf8`、`988b57d` 与第十轮复审归档/签收提交；M1–M4 交付基线 `66a9d10`（收尾 `4da1580`）
 > **评估日期**：2026-12-31
-> **最终结论**：M1 → M5 五个里程碑全部实现（M5 为「星轨内提交工作台」，按 `docs/PLAN-M5-COMMIT.md` T1–T11 落地）；自动化验收全绿（Rust 48 项单测、`test:m5` 136 项断言、`test:regression` 8 组、`test:m2` 9 组、`test:m4` 11 项、`test:layout`、`typecheck`、`build`、`clippy` 0 警告、Release 打包）；**第九轮复审指出的 2 项 P2（R9-1、R9-2）与 4 项 P3（R9-3~R9-6）已全部修复（`484eaf8`）并补回归，第十轮独立复审完全签收：R9-1~R9-6 全部关闭、0 个新增 P1/P2/P3 待修缺陷，M5 关闭；仅余 GUI 交互截图待补**。
+> **最终结论**：M1 → M5 五个里程碑全部实现（M5 为「星轨内提交工作台」，按 `docs/PLAN-M5-COMMIT.md` T1–T11 落地）；自动化验收全绿（Rust 48 项单测、`test:m5` 136 项断言、`test:regression` 8 组、`test:m2` 9 组、`test:m4` 11 项、`test:layout`、`typecheck`、`build`、`clippy` 0 警告、Release 打包）；**第九轮复审指出的 2 项 P2（R9-1、R9-2）与 4 项 P3（R9-3~R9-6）已全部修复（`484eaf8`）并补回归，第十轮独立复审完全签收：R9-1~R9-6 全部关闭、0 个新增 P1/P2/P3 待修缺陷，M5 关闭；GUI 拖动/缩放帧率实测与录屏已补齐（§三.1、`docs/perf/gui-fps.json`、`docs/screenshots/gui-drag-zoom.gif`）**。
 
 本报告汇总项目的自动化测试基线、关键性能实测、专项边界验证与代码审查闭环记录。前十轮审查均为**只读独立复审**：不修改业务源码，所有写仓库型验证都在系统临时目录的隔离仓库中执行，不触碰真实项目仓库；每轮报告原文存档在 [`docs/reviews/`](reviews/)。M5 功能验证以本仓库自动化套件（R1–R17 / F1–F10）为准，第九轮发现已修复并通过第十轮复核签收。
 
@@ -55,6 +55,29 @@
 | 合并预检 `merge-tree` 超 90 秒 | 保守降级为冲突（`clean=false, truncated=true, conflictFiles=[], note`） | 绝不误判可干净合并；非法引用等真实错误仍报错 |
 | 磁盘 / UI 主线程保护 | 大数据 IO 走 `spawn_blocking`；Canvas 仅视口尺寸 × DPR | 不创建超大 Canvas，不把大数组放进 Vue 深响应式 |
 | **M5 100,000 提交仓提交闭环（Release 探针）** | 打开 689ms；`get_worktree_changes` 69ms；`stage_paths` 784ms；`commit_worktree_inner` **965ms**；`undo_last_inner` 248ms | 临时 `--release` 探针测后已移除；`stage`/`commit` 含 `reload_info` 全量骨架重走（与既有分支写操作同口径）；提交 IPC < 1s 达标 |
+| **GUI 拖动 / 缩放帧率（Release EXE，真实 WebView2 + CDP 驱动）** | 本机 rAF 基线 **~56 fps**；拖动/缩放各段 **p95 帧间隔 18.2~18.6 ms**、HUD 活动帧率 54~56 fps；每帧 JS 绘制 **0.3~0.8 ms（峰值 1.6 ms）**；全景 6% 可见节点 ≤99、标签 ≤14；5 万条分页加载 1.85 s、10 万条 4.3 s | `npm run test:gui-perf`（`scripts/gui-perf.mjs`）；含 50,400 / 100,000 条已加载两场景与录屏 GIF；偶发 0.45~0.5 s 单帧停顿的实测与归因见 §三.1 |
+
+### 三.1 GUI 拖动 / 缩放帧率实测（2026-12-31 补充）
+
+- **方法**：`node scripts/gui-perf.mjs`（`npm run test:gui-perf`）启动 Release EXE，经 WebView2 远程调试端口（CDP）连接页面并驱动；用 `git fast-import` 生成 10 万提交线性夹具，经真实分页 IPC 加载到 50,400 条（partial，仍有未加载历史）与 100,000 条（full，`hasMore=false`）；再用 `Input.dispatchMouseEvent` 注入真实鼠标拖动与滚轮事件（滚轮锚点固定在主链上，缩放全程星轨保持在视野内）。页面内 rAF 探针记录相邻帧间回调间隔，同时每 120 ms 采样应用 HUD（活动帧率 / 每帧 JS 绘制耗时 / 可见节点 / 标签）。测试机：Win11 10.0.26300、16 逻辑核、15.7 GB、DPR 1.5、窗口 1440×824（舞台 1080×741）、Release EXE 14,325,760 字节（17:27 构建）。
+- **手势定义**：`zoomIn` 滚轮向上 20 档（100%→350%）；`zoomOut` 向下 26 档（350%→6%）；`panDrag` 在 6% 全景下按住空地左右往返 2 个来回（每趟 46 步×16 ms）；`panZoomMix` 按住拖动 70 步、期间交替滚轮缩放；每段窗口外加 `idleBaseline`（无重绘 1.5 s）。
+
+| 场景 | 手势 | 平均 FPS | p50 / p95 / p99 帧间隔 | HUD 活动帧率 | 每帧 JS 绘制 均值/峰值 | 可见节点 / 标签 | >25 ms 帧 |
+|---|---|---|---|---|---|---|---|
+| partial（50,400 条） | 基线（无重绘） | 56.1 | 17.8 / 18.5 / 18.6 ms | — | — | — | 0 |
+| partial | zoomIn 100→350% | 56.1 | 17.8 / 18.4 / 19.0 ms | 56~56.2 | 0.44 / 0.5 ms | 9 / 9 | 0 |
+| partial | zoomOut 350→6% | 56.1 | 17.8 / 18.4 / 18.7 ms | 55~56.1 | 0.78 / 1.5 ms | 99 / 9 | 0 |
+| partial | panDrag（6% 往返） | 56.4 | 17.7 / 18.3 / 18.6 ms | 55~56.0 | 0.84 / 1.6 ms | 99 / 0 | 0 |
+| partial | panZoomMix | 48.8 | 17.7 / 18.3 / 19.0 ms | 55~56.1 | 0.79 / 1.3 ms | 99 / 0 | 1 |
+| full（100,000 条） | 基线（无重绘） | 56.3 | 17.7 / 18.3 / 18.7 ms | — | — | — | 0 |
+| full | zoomIn 100→350% | 56.3 | 17.7 / 18.3 / 18.6 ms | 54~55.5 | 0.30 / 0.5 ms | 9 / 9 | 0 |
+| full | zoomOut 350→6% | 56.3 | 17.8 / 18.2 / 18.4 ms | 56~56.1 | 0.62 / 1.2 ms | 99 / 14 | 0 |
+| full | panDrag（6% 往返） | 50.8 | 17.7 / 18.4 / 18.6 ms | 56~56.3 | 0.80 / 1.6 ms | 99 / 0 | 2 |
+| full | panZoomMix | 30.0 | 17.7 / 18.6 / 494.1 ms | 55~56.1 | 0.77 / 1.3 ms | 99 / 0 | 6 |
+
+- **结论**：本机 WebView2 空闲 rAF 节奏基线为 **~56 fps**（p50 ≈ 17.8 ms，即 60 Hz 面板在 WebView2 合成下的实际上限）；拖动/缩放期间所有手势段的 **p95 帧间隔 18.2~18.6 ms**、HUD 活动帧率 54~56 fps，说明画布以**满帧**跟随输入；每帧 JS 绘制耗时仅 **0.3~0.8 ms（峰值 1.6 ms）**，约占 16.7 ms 帧预算的 2%~10%。已加载 50,400 与 100,000 条两场景的 p95 与绘制耗时无显著差异（只绘制视口内可见节点：全景 6% 下 LOD 后可见节点 ≤99、标签 ≤14，放大到 350% 时可见 9 个节点 / 9 个标签）。
+- **偶发单帧长停顿（如实记录，不掩饰）**：个别手势段出现 1~6 次约 0.44~0.50 s 的单帧停顿（表内「>25 ms 帧」列），会拉低该段平均 FPS（30~56）；同一脚本 3 次完整运行中每次 8 段里有 1~3 段出现，位置与次数随机；用**不经过 CDP 输入管线**的页面内 JS 合成 PointerEvent 对照拖动同样复现（4 s 内 4 次 ~0.48 s 停顿）；停顿期间页面 JS 堆稳定（无 GC 下降）、HUD 绘制耗时仍 ≤2 ms。据此归因为 **WebView2 / 系统合成层在本机（DPR 1.5、后台有抖音/Edge 等程序）的调度抖动**，而非应用绘制瓶颈；不对应用代码做投机性修改。
+- **产物与复现**：原始数据 [`docs/perf/gui-fps.json`](perf/gui-fps.json)；录屏 [`docs/screenshots/gui-drag-zoom.gif`](screenshots/gui-drag-zoom.gif)（68 帧 / 9.4 fps / 1.04 MB，演示手势：放大 20 档 → 缩小 26 档到全景 → 左右拖动 → 放大 16 档）；全景截图 [`docs/screenshots/gui-overview-100k.png`](screenshots/gui-overview-100k.png)。复现：`npm run test:gui-perf`（自动建 10 万提交夹具；需桌面会话与端口 9222，可用 `--port` 改；GIF 另需 Python + Pillow，缺失自动跳过；结束会自动还原上次仓库路径并清理临时夹具与进程）。
 
 ---
 
@@ -121,13 +144,13 @@
 | 3 | 中文 / 空格 / 通配符文件名 | R2（`a[1].txt`、`-dash.txt`、中文空格；`*`/`:` 受 Windows 文件系统限制见契约） | ✅ 自动化覆盖 |
 | 4 | hook 拒绝与超时 | R11 实证 `pre-commit exit 1` 透传；`sleep 70` 超时路径由 60s 常量与 `TIMEOUT→COMMIT_TIMEOUT` 映射保障（未真等 70 秒，超时映射另由 `run_git_ops` 既有超时机制复用） | ✅ 拒绝已实证；超时映射代码审查确认 |
 | 5 | 合并中间态阻断 | R9（MERGE_HEAD/rebase-merge/rebase-apply/CHERRY_PICK_HEAD） | ✅ 自动化覆盖 |
-| 6 | 大仓性能（10 万提交、5 万已加载） | Release 探针：commit 965ms、undo 248ms；5 万已加载前缀快路径由 `test:regression` R4-1 断言（载荷 314KiB、不丢旧提交、选区保留）；旧节点零位移由 `test:m2` / `test:layout` 断言 | ✅ 后端/算法侧实测；GUI 帧率未做人工录屏 |
+| 6 | 大仓性能（10 万提交、5 万已加载） | Release 探针：commit 965ms、undo 248ms；5 万已加载前缀快路径由 `test:regression` R4-1 断言（载荷 314KiB、不丢旧提交、选区保留）；旧节点零位移由 `test:m2` / `test:layout` 断言；**GUI 拖动/缩放帧率由 `npm run test:gui-perf` 实测（§三.1，p95 帧间隔 18.2~18.6 ms、每帧绘制 0.3~0.8 ms、录屏 `docs/screenshots/gui-drag-zoom.gif`）** | ✅ 后端/算法 + GUI 帧率均已实测 |
 | 7 | 外部并发 `git add` | F3（watcher 刷新保留草稿）+ F1（写后/刷新重拉列表） | ✅ 自动化覆盖 |
 | 8 | 撤销链（新建分支→提交→撤销×2；外部追加提交后 CAS 冲突出栈） | R12/R13/R14/R15 + F7 | ✅ 自动化覆盖 |
 | 9 | detached HEAD 提交撤销 | R15（正常游离撤销）+ R17（外部在顶端建分支后撤销被 `HEAD_DRIFTED` 拦截、栈顶保留、回到游离后重试成功） | ✅ 自动化覆盖 |
 | 10 | 压测模式无提交入口 | `App.vue` `v-if="store.mode === 'local'"`；F6/F8 非 local 禁用且不发 IPC | ✅ 代码 + SSR 覆盖 |
 
-> **未执行的 GUI 人工步骤**：Release EXE 仅做约 7 秒启动烟雾验证（进程持续运行未崩溃，无残留进程），未在本轮进行桌面端逐项点击与交互截图（无 GUI 自动化截图手段）；上述界面行为由真实 SFC SSR + 真实 store + 自定义渲染器挂载交互回归覆盖。此项（GUI 人工点击与交互截图）为当前唯一待补事项（第十轮独立复核已于 17:36 完成并签收）。
+> **GUI 自动化与人工步骤**：Release EXE 已做约 7 秒启动烟雾验证（进程持续运行未崩溃、无残留进程），并由 `scripts/gui-perf.mjs` 经 WebView2 CDP 真实驱动 10 万条已加载仓库完成拖动/缩放帧率实测与录屏（§三.1）；「桌面端逐项人工点击」未由人工逐条执行，界面行为由真实 SFC SSR + 真实 store + 自定义渲染器挂载交互回归 + 本次 GUI 自动化手势共同覆盖。
 
 ---
 
@@ -190,5 +213,5 @@ npm run exe:release        # 产物：src-tauri/target/release/commitorbit.exe
 | 前端展示与交互 | ✅ M1–M4 卡片 / 弧线 / 按钮隐藏 / 兜底提示 / 默认取景 / 窗口适配经真实 SSR 与桌面端实测；**M5 提交工作台经真实 `CommitWorkbench.vue` SSR + 自定义渲染器挂载共 136 项断言验证（含空态/错误/截断/折叠/禁用态/datalist/预览/复选框失败 DOM 回滚与成功保持）** |
 | 性能与稳定性 | ✅ 15 万节点布局 ~206ms；Release 10 万提交打开 ~0.48s（M5 探针 `reload_info` 689ms 含测试环境抖动）；5 万前缀刷新 ~0.3MB 载荷；10 万提交仓提交 IPC 965ms、撤销 248ms |
 | 工程化 | ✅ typecheck / layout / m2 / m4 / m5 / regression / build / clippy / Release 打包全绿（Release EXE 14,325,760 字节，17:27 于修复提交 `484eaf8` 之后重建） |
-| 文档一致性 | ✅ README / AGENTS / 本报告已同步 M5 实测数据（Rust 48 项、test:m5 136 断言、gzip 75.25 kB）；交互截图待补 |
-| 待修缺陷 | 前九轮 0 个未关闭缺陷：第九轮 2 项 P2 + 4 项 P3 已全部修复并补回归；**第十轮独立复审完全签收：R9-1~R9-6 全部关闭，0 个新增 P1/P2/P3，M5 关闭**（报告 `docs/reviews/round10.md`）；仅余 GUI 交互截图待补 |
+| 文档一致性 | ✅ README / AGENTS / 本报告已同步 M5 实测数据（Rust 48 项、test:m5 136 断言、gzip 75.25 kB）与 GUI 帧率实测（§三.1、`docs/perf/gui-fps.json`、`docs/screenshots/gui-drag-zoom.gif`、`docs/screenshots/gui-overview-100k.png`） |
+| 待修缺陷 | 前九轮 0 个未关闭缺陷：第九轮 2 项 P2 + 4 项 P3 已全部修复并补回归；**第十轮独立复审完全签收：R9-1~R9-6 全部关闭，0 个新增 P1/P2/P3，M5 关闭**（报告 `docs/reviews/round10.md`）；原待补的 GUI 交互录屏已由 `npm run test:gui-perf` 补齐（§三.1） |

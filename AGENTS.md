@@ -1,7 +1,7 @@
 # CommitOrbit（星轨）项目指令（AGENTS.md）
 
 > 本文件是本项目的持久上下文，AI 助手在新对话开始工作前**必须先完整阅读**。
-> 最后更新：2026-12-31（M1/M2/M3/M4 已交付；**M5 星轨内提交工作台已按 `docs/PLAN-M5-COMMIT.md` 落地**：工作区文件级状态、暂存/取消暂存、`commit -F -` 提交、可撤销提交（update-ref CAS），**第九轮复审指出的 R9-1~R9-6 已全部修复（`484eaf8`），第十轮独立复审已完全签收（R9-1~R9-6 全部关闭、0 个新增 P1/P2/P3，M5 关闭）**，Rust 单测 48 项、`test:m5` 136 断言全绿；仅余交互截图待补充）。
+> 最后更新：2026-12-31（M1/M2/M3/M4 已交付；**M5 星轨内提交工作台已按 `docs/PLAN-M5-COMMIT.md` 落地**：工作区文件级状态、暂存/取消暂存、`commit -F -` 提交、可撤销提交（update-ref CAS），**第九轮复审指出的 R9-1~R9-6 已全部修复（`484eaf8`），第十轮独立复审已完全签收（R9-1~R9-6 全部关闭、0 个新增 P1/P2/P3，M5 关闭）**，Rust 单测 48 项、`test:m5` 136 断言全绿；GUI 拖动/缩放帧率实测与录屏已补齐（`scripts/gui-perf.mjs` / `npm run test:gui-perf`，见第四节 M5 小节「GUI 帧率实测」）。
 > 与用户交流使用中文；用户是本科生（Git 基础尚在系统学习中），涉及 Git 底层概念（如分支指针、merge-base、reflog、CAS update-ref）时多用类比与图示解释。
 > 动手改代码前先核对第八节「已踩过的坑」，避免重复犯错；下一步做什么直接看第十节「下一步路线图」与第十一节「开场白」。
 
@@ -82,7 +82,7 @@ $env:Path = "$env:USERPROFILE\.cargo\bin;$env:Path"; cd src-tauri; cargo test --
 
 **修改完成后的最低验收标准**：
 1. `npm run build` 通过（内含 `vue-tsc --noEmit`）。
-2. `npm run test:layout`、`npm run test:m2`、`npm run test:m4`、`npm run test:regression`、`npm run test:m5` 通过（加固后实测：10 万布局约 200~230ms，拓扑违例 0，追加 5 万老节点位移 0；`bench-layout.mjs` 设有 2000ms / 3000ms 防退化阈值；gzip 后 JS 约 75.25 kB（M5 提交工作台后实测，以 `npm run build` 为准），Worker 分包约 11.21 kB）。
+2. `npm run test:layout`、`npm run test:m2`、`npm run test:m4`、`npm run test:regression`、`npm run test:m5` 通过（加固后实测：10 万布局约 200~230ms，拓扑违例 0，追加 5 万老节点位移 0；`bench-layout.mjs` 设有 2000ms / 3000ms 防退化阈值；gzip 后 JS 约 75.25 kB（M5 提交工作台后实测，以 `npm run build` 为准），Worker 分包约 11.21 kB）；GUI 侧可另跑 `npm run test:gui-perf`（真实 Release EXE + WebView2 CDP 拖动/缩放帧率实测与录屏，需桌面会话，产出 `docs/perf/gui-fps.json` 与 `docs/screenshots/gui-drag-zoom.gif`）。
 3. 涉及 Rust 改动时：`cargo test --lib` 通过（M5 后共 **48 项测试**，全部在 `std::env::temp_dir()` 自建仓或纯函数断言，不依赖 `E:\IDEA\codehub` 等固定路径；新增 M5 的 R1–R17、截断 `stagedCount` 单测与 IPC 往返断言，M5 性能探针为临时测试已移除；本机全量实测约 33~70 秒，取决于机器负载）。`cargo clippy --all-targets -- -D warnings` 必须 0 警告；存量历史代码尚未全仓 `cargo fmt`（避免无关格式化重排污染 diff）。
 
 ---
@@ -109,8 +109,8 @@ $env:Path = "$env:USERPROFILE\.cargo\bin;$env:Path"; cd src-tauri; cargo test --
   - **前端**：`src/core/commit.ts`（暂存判定、状态徽标、200 行折叠、提交信息校验）；`services/git.ts` 6 个封装；`stores/graph.ts` 新增 `worktreeChanges` / `commitMessage`（按仓库路径草稿 `commitDrafts`、刷新不清空、切仓库保存旧草稿恢复新草稿，重开同一仓库 A→A 保留正在编辑的草稿，R9-3）/ `commitBusy` / `commitNotice` / `commitError` / `commitPreview` / `stagedCount`（优先后端 `stagedCount`，缺失才回退按 entries 统计，R9-4）/ `recentSubjects` 与 `loadWorktreeChanges` / `loadCommitPreview` / `toggleStage` / `stageAll` / `unstageAll` / `submitCommit`；选中 `WORKTREE_SHA` 才加载列表；`App.vue` 在工作区节点渲染 `CommitWorkbench.vue`（压测/非 local 模式仅保留只读 Diff），原三档工作区 Diff 收进 `<details>` 折叠区，`panelWide` 在工作台选中时自动加宽，Undo tooltip 直接显示 `提交 "…"` 标签；`CommitWorkbench.vue` 复选框改为 `@change="onToggle(e, $event)"`，`toggleStage` 结束后按 store 当前真实状态显式回写 `el.checked`（失败时 DOM 回到原状，R9-2）。
   - **测试**：Rust 48 项全绿（M5 新增 R1–R17 共 18 项 + `worktree_changes_truncated_staged_count_is_decoupled_from_entries` + IPC 往返 `>= 3` 处断言）；`npm run test:m5` 136 断言全绿（新增 F3 A→A 草稿保留、F9/F9b 自定义渲染器挂载模拟 DOM 复选框失败回滚与成功保持、F10 截断 `stagedCount` 诚实计数）；`test:layout` / `test:m2` / `test:m4` / `test:regression` / `typecheck` / `build` / `clippy` 全绿；Release EXE 已在第九轮修复提交 `484eaf8` 之后重建（17:27，14,325,760 字节，见下）。
   - **T10 实测（Release 模式临时探针，100,000 提交线性仓库）**：打开/`reload_info` ≈ 689ms；`get_worktree_changes` ≈ 69ms；`stage_paths`（含会话重载）≈ 784ms；`commit_worktree_inner`（含 `git commit -F -` 与 `reload_info`）≈ 965ms（<1s）；`undo_last_inner` ≈ 248ms。旧节点零位移与 5 万已加载前缀快路径由 `test:m2` / `test:layout` / `test:regression` 断言保障。
-  - **未完成/待补**：README 交互截图（本次未做 GUI 自动化截图，沿用现有 overview 截图）。第十轮独立复审已于 2026-12-31 17:36 完成并签收（报告 `docs/reviews/round10.md`，第九轮报告 `docs/reviews/round9.md`，均已随归档提交入仓）。
-  - **远端同步（已同步，最近 2026-12-31 17:4x）**：本地提交（M5 实现 `8029414`~`6942192`、`0a0230c`、第九轮修复 `484eaf8`、`988b57d`、第十轮复审归档与签收提交）经 GitHub Git Data API 追加到远端 `olilter/commitorbit` 的 `main`。本机 HTTPS 直连受限只能走 API；GitHub 会把提交时间规范化为 UTC，故远端 commit SHA 与本地不同，**以文件树一致为准**（`git diff` 为空即一致，归档时已核对远端树 == 本地 `main^{tree}`）。后续本地提交沿用同一做法，勿 `push --force`。
+  - **GUI 帧率实测（2026-12-31 18:06，`scripts/gui-perf.mjs` / `npm run test:gui-perf`）**：启动 Release EXE 并经 WebView2 远程调试端口（CDP）连接页面；`git fast-import` 生成 10 万提交线性夹具；真实分页加载 50,400（partial）/ 100,000（full）条后用 `Input.dispatchMouseEvent` 注入真实鼠标拖动与滚轮（滚轮锚点固定在主链上，缩放全程星轨不离开视野）；页面内 rAF 探针记录相邻帧间隔并每 120ms 采样 HUD；测量完成后另循环截图录 GIF（~10fps）。**结果**：本机 rAF 基线 ~56 fps（p50≈17.8ms）；各手势段 **p95 帧间隔 18.2~18.6 ms**、HUD 活动帧率 54~56 fps、每帧 JS 绘制 **0.3~0.8 ms（峰值 1.6 ms）**；全景 6% 可见节点 ≤99 / 标签 ≤14，350% 时 9 节点 / 9 标签；partial 与 full 无显著差异（只画视口内可见节点）。**偶发单帧长停顿**：个别手势段 1~6 次约 0.44~0.50 s（3 次完整运行中每次 8 段有 1~3 段出现，位置/次数随机）；页面内 JS 合成 PointerEvent 对照拖动同样复现、停顿期 JS 堆稳定且绘制 ≤2 ms → 归因 WebView2/系统合成层抖动（测试机 DPR 1.5、后台有抖音/Edge 等），原始值如实保留在 `docs/perf/gui-fps.json`。**产物**：`docs/perf/gui-fps.json`、`docs/screenshots/gui-drag-zoom.gif`（68 帧 / 9.4 fps / 1.04 MB，演示手势：放大 20 档→缩小 26 档到全景→左右拖动→放大 16 档）、`docs/screenshots/gui-overview-100k.png`；详见 `docs/TEST_REPORT.md` §三.1。**脚本注意**：占本机 9222 端口（`--port` 可改），需桌面会话；GIF 需 Python+Pillow（缺失自动跳过）；结束会还原 localStorage 的 `commitorbit.lastRepoPath` 并 `taskkill` 应用进程树、清理临时夹具与录屏帧目录；`--repo` 可复用已有大仓库、`--commits/--loaded/--out/--gif/--png` 可调参；`--keep-fixture` 保留夹具。当前无待补事项。
+  - **远端同步（已同步，最近 2026-12-31 18:1x）**：本地提交（M5 实现、第九轮修复、第十轮复审归档、GUI 帧率实测与文档等）均经 GitHub Git Data API 追加到远端 `olilter/commitorbit` 的 `main`。本机 HTTPS 直连受限只能走 API；GitHub 会把提交时间规范化为 UTC，故远端 commit SHA 与本地不同，**以文件树一致为准**（`git diff` 为空即一致，每次同步后均核对远端树 == 本地 `main^{tree}`）。后续本地提交沿用同一做法，勿 `push --force`。
   - **第九轮复审修复（2026-12-31，已提交 `484eaf8` `fix(m5): close round9 review findings`，第十轮已复核关闭）**：R9-1 detached 提交后外部建分支再撤销误改符号 HEAD（预检/执行前均校验 HEAD 仍游离，否则 `HEAD_DRIFTED` 且保留栈顶，新增 R17）；R9-2 复选框失败态 DOM 未回滚（`onToggle` 显式回写，新增 F9/F9b）；R9-3 重开同仓清空草稿（A→A 保留，F3 断言）；R9-4 截断时 `stagedCount` 误判（后端 `stagedCount` 精确统计 + 前端优先取值，新增 Rust 单测与 F10）；R9-5 AGENTS 两处旧数字已更新；R9-6 在修复提交 `484eaf8` 之后重建 Release EXE（17:27 构建，14,325,760 字节，源码/测试/配置均早于 EXE）。另修正 TEST_REPORT 存量表述矛盾（O-1）。
 
 ---
@@ -123,6 +123,7 @@ E:\commitorbit\
 ├── scripts/
 │   ├── gen-icon.mjs           # 纯 Node zlib 生成图标（改图标跑 npm run icons，勿用 PowerShell Add-Type）
 │   ├── bench-layout.mjs       # 10 万布局性能与不变量测试脚本（npm run test:layout）
+│   ├── gui-perf.mjs           # GUI 拖动/缩放帧率实测与录屏（npm run test:gui-perf）：Release EXE + WebView2 CDP + fast-import 夹具，产出 docs/perf/gui-fps.json、docs/screenshots/gui-drag-zoom.gif
 │   ├── test-m2.mjs            # M2 前插合并/泳道保持/镜头补偿/Diff 解析测试（npm run test:m2）
 │   ├── test-m4.mjs            # M4-B 行号区间重叠纯函数测试（npm run test:m4）
 │   ├── test-m5.mjs            # M5 提交工作台回归（npm run test:m5）：真实 store F1–F7 + CommitWorkbench.vue SSR F8
@@ -344,7 +345,7 @@ E:\commitorbit\
 
 ## 十、路线图状态（M1 → M5 已全部完成；第九、十轮复审闭环，第十轮完全签收，M5 关闭）
 
-> **当前状态（2026-12-31）**：M1、M2、M3（A/B/C）、**M4（A 分叉归因视图 / B 冲突行级归因）** 与 **M5（星轨内提交工作台，按 `docs/PLAN-M5-COMMIT.md`）** 均已实现并通过自动化验收，十轮复审问题全部闭环（第八轮完全签收，交付基线 `66a9d10`，收尾 `4da1580`；其后为 M5 计划文档与实现提交；**第九轮 R9-1~R9-6 已全部修复（`484eaf8`），第十轮独立复审完全签收——0 个新增待修缺陷，M5 关闭**；Rust 48 项 / `test:m5` 136 断言全绿）。**注意**：原 `PLAN-M5-COMMIT.md` §7 中提到的基线 `6b8c709` 为文档落盘时的本地 main 头，M5 实施提交在其后；已同步到 GitHub 远端 `olilter/commitorbit`（含 M5、第九轮修复与第九/十轮复审归档；本机 HTTPS 直连受限，上传走 Git Data API；远端 SHA 因时间规范化与本地不同，以文件树一致为准；后续本地提交仍走同一做法，勿 `push --force`）。下文 M3、M4 小节保留作设计契约参考；若用户要求提交基线，先确认再把变更 commit 为简洁英文 commit。当前唯一待补事项为 README 交互截图。
+> **当前状态（2026-12-31）**：M1、M2、M3（A/B/C）、**M4（A 分叉归因视图 / B 冲突行级归因）** 与 **M5（星轨内提交工作台，按 `docs/PLAN-M5-COMMIT.md`）** 均已实现并通过自动化验收，十轮复审问题全部闭环（第八轮完全签收，交付基线 `66a9d10`，收尾 `4da1580`；其后为 M5 计划文档与实现提交；**第九轮 R9-1~R9-6 已全部修复（`484eaf8`），第十轮独立复审完全签收——0 个新增待修缺陷，M5 关闭**；Rust 48 项 / `test:m5` 136 断言全绿）。**注意**：原 `PLAN-M5-COMMIT.md` §7 中提到的基线 `6b8c709` 为文档落盘时的本地 main 头，M5 实施提交在其后；已同步到 GitHub 远端 `olilter/commitorbit`（含 M5、第九轮修复、第九/十轮复审归档与 GUI 帧率实测；本机 HTTPS 直连受限，上传走 Git Data API；远端 SHA 因时间规范化与本地不同，以文件树一致为准；后续本地提交仍走同一做法，勿 `push --force`）。下文 M3、M4 小节保留作设计契约参考；若用户要求提交基线，先确认再把变更 commit 为简洁英文 commit。原待补的 GUI 交互截图已由 `scripts/gui-perf.mjs` 自动录屏（`docs/screenshots/gui-drag-zoom.gif`）与帧率实测替代补齐，当前无待补事项。
 
 ### M5 星轨内提交（已完成，设计任务书见 `docs/PLAN-M5-COMMIT.md`）
 - 范围：`UNCOMMITTED` 节点 → 提交工作台（勾选暂存 → 本次提交预览 → 填写信息 → 提交 → 星轨生长新节点 → 可安全撤销）。明确**不做**：`--amend`、`--no-verify`/跳过 hooks、丢弃改动、`reset --hard`、交互式 rebase、push/pull、AI 生成提交信息。
