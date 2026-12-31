@@ -3,6 +3,7 @@ import { computed, markRaw, onScopeDispose, shallowRef, ref } from 'vue'
 import type { UnlistenFn } from '@tauri-apps/api/event'
 import type {
   CommitDetail,
+  CommitDone,
   CompactCommit,
   DiffResult,
   DivergenceResult,
@@ -12,9 +13,11 @@ import type {
   RelationLink,
   RepoInfo,
   UndoEntry,
+  WorktreeChanges,
   WorktreeOverview
 } from '../core/types'
 import { analyzeConflictOverlap, createDegradedConflictAnalysis, type ConflictLineAnalysis } from '../core/conflict'
+import { isStagedChange, validateCommitMessage } from '../core/commit'
 import {
   appendLayout,
   applyOffsets,
@@ -32,6 +35,7 @@ import {
 } from '../core/refresh'
 import {
   analyzeDivergence,
+  commitWorktree,
   compareCommits,
   createBranch,
   createTag,
@@ -39,6 +43,7 @@ import {
   fetchCommitDiff,
   fetchGraphPage,
   fetchStashDiff,
+  fetchWorktreeChanges,
   fetchWorktreeDiff,
   fetchWorktreeOverview,
   findConflictCommits,
@@ -50,9 +55,13 @@ import {
   openLocalRepository,
   previewMerge,
   refreshRepository,
+  stageAllPaths,
+  stagePaths,
   stopRepositoryWatch,
   switchBranch,
-  undoLast
+  undoLast,
+  unstageAllPaths,
+  unstagePaths
 } from '../services/git'
 
 export type WorktreeScope = 'all' | 'unstaged' | 'staged'
@@ -66,6 +75,10 @@ export interface PrecheckItem extends MergePreview {
 function sameRepoPath(a: string, b: string): boolean {
   const norm = (s: string) => s.replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase()
   return norm(a) === norm(b)
+}
+
+function repoDraftKey(path: string): string {
+  return path.replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase()
 }
 
 export const useGraphStore = defineStore('graph', () => {
@@ -125,6 +138,21 @@ export const useGraphStore = defineStore('graph', () => {
   const opsNotice = ref('')
   const opsError = ref('')
   const undoStack = shallowRef<UndoEntry[]>([])
+
+  // M5 提交工作台：文件级状态 / 提交信息草稿（按仓库路径保存，刷新不清空）/ 本次提交预览
+  const worktreeChanges = shallowRef<WorktreeChanges | null>(null)
+  const worktreeChangesLoading = ref(false)
+  const worktreeChangesError = ref('')
+  const commitMessage = ref('')
+  const commitDrafts = new Map<string, string>()
+  const commitBusy = ref(false)
+  const commitNotice = ref('')
+  const commitError = ref('')
+  const commitPreview = shallowRef<DiffResult | null>(null)
+  const commitPreviewLoading = ref(false)
+  const commitPreviewError = ref('')
+  let wtChangesSeq = 0
+  let commitPreviewSeq = 0
 
   // M3-C 冲突来源高亮：大 Set 用 markRaw 非深响应式保存，通过 highlightVersion 轻量通知渲染器
   const highlightSourceSet = markRaw(new Set<string>())
@@ -259,6 +287,21 @@ export const useGraphStore = defineStore('graph', () => {
     if (virtualSelectedKind.value !== 'stash') return null
     const sha = selectedShas.value[0]
     return stashes.value.find(s => s.virtualSha === sha) || null
+  })
+  /** 已暂存条目数（提交按钮可用性与预览区提示都依赖它） */
+  const stagedCount = computed(() => (worktreeChanges.value?.entries ?? []).filter(isStagedChange).length)
+  /** 最近提交标题（最多 50 条，去重），用于提交信息 datalist 联想（纯前端，无需后端接口） */
+  const recentSubjects = computed<string[]>(() => {
+    const seen = new Set<string>()
+    for (const c of commits.value) {
+      if (c.virtual) continue
+      const s = c.subject?.trim()
+      if (s && !seen.has(s)) {
+        seen.add(s)
+        if (seen.size >= 50) break
+      }
+    }
+    return [...seen]
   })
 
   const conflictHighlightSummary = computed(() => {
@@ -501,6 +544,8 @@ export const useGraphStore = defineStore('graph', () => {
       compareDiffError.value = ''
       compareDiffLoading.value = false
       if (sel[0] === WORKTREE_SHA) {
+        // M5：选中工作区节点才加载文件级状态与暂存预览（选中真实提交不触发 get_worktree_changes）
+        void loadWorktreeChanges()
         await loadWorktreeDiff(dToken)
       } else if (sel[0].startsWith('STASH-')) {
         const st = stashes.value.find(s => s.virtualSha === sel[0])
@@ -634,6 +679,8 @@ export const useGraphStore = defineStore('graph', () => {
       return
     }
     const seq = ++openSeq
+    // 记下旧仓库路径：用于切换仓库时保存旧草稿（下方 repoInfo 很快会被覆盖）
+    const prevRepoPath = repoInfo.value?.path ?? ''
     stopListening()
     loading.value = true
     errorMsg.value = ''
@@ -669,6 +716,22 @@ export const useGraphStore = defineStore('graph', () => {
       opsNotice.value = ''
       opsError.value = ''
       undoStack.value = []
+      // M5 切换仓库：保存旧仓库草稿、恢复新仓库草稿（新仓库无草稿即清空）；列表、预览与提示一并复位
+      if (prevRepoPath && !sameRepoPath(prevRepoPath, info.path)) {
+        commitDrafts.set(repoDraftKey(prevRepoPath), commitMessage.value)
+      }
+      commitMessage.value = commitDrafts.get(repoDraftKey(info.path)) ?? ''
+      worktreeChanges.value = null
+      worktreeChangesError.value = ''
+      worktreeChangesLoading.value = false
+      commitNotice.value = ''
+      commitError.value = ''
+      commitPreview.value = null
+      commitPreviewError.value = ''
+      commitPreviewLoading.value = false
+      commitBusy.value = false
+      wtChangesSeq++
+      commitPreviewSeq++
       clearConflictHighlight()
       clearDivergenceHighlight()
       closeFileConflictAttribution()
@@ -1149,6 +1212,11 @@ export const useGraphStore = defineStore('graph', () => {
       const info = await undoLast(repoInfo.value.path)
       if (mode.value === 'local') {
         await performRefresh(false)
+        // M5：撤销提交后改动回到暂存区；若正选中 UNCOMMITTED 节点，重新拉取工作区列表与提交预览
+        if (selectedShas.value.length === 1 && selectedShas.value[0] === WORKTREE_SHA) {
+          await loadWorktreeChanges()
+        }
+        commitNotice.value = ''
         opsNotice.value = `已撤销：${topLabel}`
       }
       await refreshUndoStack()
@@ -1189,6 +1257,161 @@ export const useGraphStore = defineStore('graph', () => {
       p => createTag(p, trimmedName, targetSha.trim() || 'HEAD', message?.trim() || undefined),
       () => `已创建标签 ${trimmedName}`
     )
+  }
+
+  // ---------- M5 提交工作台（勾选暂存 → 预览 → 提交 → 可安全撤销） ----------
+
+  /** 拉取文件级工作区状态；仅应在选中 UNCOMMITTED 节点或写操作之后调用 */
+  async function loadWorktreeChanges(): Promise<void> {
+    if (mode.value !== 'local' || !repoInfo.value) return
+    const path = repoInfo.value.path
+    const req = ++wtChangesSeq
+    worktreeChangesLoading.value = true
+    worktreeChangesError.value = ''
+    try {
+      const res = await fetchWorktreeChanges(path)
+      if (req !== wtChangesSeq || mode.value !== 'local' || !repoInfo.value || !sameRepoPath(path, repoInfo.value.path)) return
+      worktreeChanges.value = markRaw(res)
+    } catch (e) {
+      if (req !== wtChangesSeq) return
+      worktreeChangesError.value = formatIpcError(e)
+    } finally {
+      if (req === wtChangesSeq) worktreeChangesLoading.value = false
+    }
+    if (req === wtChangesSeq && mode.value === 'local') void loadCommitPreview()
+  }
+
+  /** 本次提交预览：对已暂存集合取一次 get_worktree_diff(scope='staged') */
+  async function loadCommitPreview(): Promise<void> {
+    if (mode.value !== 'local' || !repoInfo.value) return
+    const path = repoInfo.value.path
+    const req = ++commitPreviewSeq
+    commitPreviewLoading.value = true
+    commitPreviewError.value = ''
+    try {
+      const d = await fetchWorktreeDiff(path, 'staged')
+      if (req !== commitPreviewSeq || mode.value !== 'local' || !repoInfo.value || !sameRepoPath(path, repoInfo.value.path)) return
+      commitPreview.value = markRaw(d)
+    } catch (e) {
+      if (req !== commitPreviewSeq) return
+      commitPreview.value = null
+      commitPreviewError.value = formatIpcError(e)
+    } finally {
+      if (req === commitPreviewSeq) commitPreviewLoading.value = false
+    }
+  }
+
+  /** 用后端返回的 UpdateResult 覆盖本地列表与仓库信息（后端为唯一事实来源） */
+  function applyUpdateResult(path: string, res: { info: RepoInfo; changes: WorktreeChanges }): boolean {
+    if (mode.value !== 'local' || !repoInfo.value || !sameRepoPath(path, repoInfo.value.path)) return false
+    repoInfo.value = res.info
+    refs.value = res.info.refs
+    worktreeChanges.value = markRaw(res.changes)
+    wtChangesSeq++
+    worktreeChangesLoading.value = false
+    worktreeChangesError.value = ''
+    return true
+  }
+
+  /** 单文件勾选/取消暂存：非乐观更新——只有后端成功返回后才用其 changes 覆盖本地状态 */
+  async function toggleStage(targetPath: string): Promise<boolean> {
+    if (mode.value !== 'local' || !repoInfo.value) return false
+    if (opsBusy.value || commitBusy.value) return false
+    const entry = (worktreeChanges.value?.entries ?? []).find(e => e.path === targetPath)
+    if (!entry) return false
+    const path = repoInfo.value.path
+    const staging = !isStagedChange(entry)
+    opsBusy.value = true
+    commitError.value = ''
+    try {
+      const res = staging ? await stagePaths(path, [targetPath]) : await unstagePaths(path, [targetPath])
+      if (!applyUpdateResult(path, res)) return true
+      await performRefresh(false)
+      void loadCommitPreview()
+      await refreshUndoStack()
+      return true
+    } catch (e) {
+      // 未做乐观翻转：失败时本地勾选态保持原样（即回到/停留在后端此前状态）
+      commitError.value = formatIpcError(e)
+      return false
+    } finally {
+      opsBusy.value = false
+    }
+  }
+
+  async function runStageAllOp(stage: boolean): Promise<boolean> {
+    if (mode.value !== 'local' || !repoInfo.value) return false
+    if (opsBusy.value || commitBusy.value) return false
+    const path = repoInfo.value.path
+    opsBusy.value = true
+    commitError.value = ''
+    try {
+      const res = stage ? await stageAllPaths(path) : await unstageAllPaths(path)
+      if (!applyUpdateResult(path, res)) return true
+      await performRefresh(false)
+      void loadCommitPreview()
+      await refreshUndoStack()
+      return true
+    } catch (e) {
+      commitError.value = formatIpcError(e)
+      return false
+    } finally {
+      opsBusy.value = false
+    }
+  }
+
+  async function stageAll(): Promise<boolean> {
+    return runStageAllOp(true)
+  }
+
+  async function unstageAll(): Promise<boolean> {
+    return runStageAllOp(false)
+  }
+
+  /** 提交已暂存改动；失败保留草稿与暂存状态，成功清空输入并刷新星轨 / 撤销栈 */
+  async function submitCommit(): Promise<CommitDone | null> {
+    if (mode.value !== 'local' || !repoInfo.value) return null
+    if (commitBusy.value || opsBusy.value) return null
+    const rawMessage = commitMessage.value
+    const invalid = validateCommitMessage(rawMessage)
+    if (invalid) {
+      commitError.value = invalid
+      return null
+    }
+    if (stagedCount.value === 0) {
+      commitError.value = '没有已暂存的改动，请先勾选要提交的文件。'
+      return null
+    }
+    const path = repoInfo.value.path
+    commitBusy.value = true
+    commitError.value = ''
+    commitNotice.value = ''
+    try {
+      const res = await commitWorktree(path, rawMessage)
+      if (mode.value === 'local' && repoInfo.value && sameRepoPath(path, repoInfo.value.path)) {
+        repoInfo.value = res.info
+        refs.value = res.info.refs
+        // 成功后清空输入与该仓库草稿
+        commitMessage.value = ''
+        commitDrafts.delete(repoDraftKey(path))
+        const shortOid = res.oid.slice(0, 7)
+        const noteText = res.note ? `（${res.note}）` : ''
+        commitNotice.value = `已提交 ${shortOid} · ${res.subject}（${res.files} 个文件，+${res.insertions} −${res.deletions}）${noteText}`
+        opsNotice.value = `已提交 ${shortOid} · ${res.subject}${noteText}`
+        // 主动刷新（前缀增量路径前插新节点，选区仍为 UNCOMMITTED），并同步撤销栈与文件列表
+        await performRefresh(false)
+        await refreshUndoStack()
+        await loadWorktreeChanges()
+        void loadCommitPreview()
+      }
+      return res
+    } catch (e) {
+      // 失败：保留提交信息与暂存状态，仅在工作台内联报错（不触发刷新，避免选区跳变）
+      commitError.value = formatIpcError(e)
+      return null
+    } finally {
+      commitBusy.value = false
+    }
   }
 
   // ---------- M4-A 分叉归因 ----------
@@ -1290,6 +1513,11 @@ export const useGraphStore = defineStore('graph', () => {
     compareDiff, compareDiffLoading, compareDiffError, compareThreeDot,
     worktree, precheckResults, precheckLoading, mergeTargetBranch, mergeSourceBranch,
     opsBusy, opsNotice, opsError, undoStack,
+    worktreeChanges, worktreeChangesLoading, worktreeChangesError,
+    commitMessage, commitBusy, commitNotice, commitError,
+    commitPreview, commitPreviewLoading, commitPreviewError,
+    stagedCount, recentSubjects,
+    loadWorktreeChanges, loadCommitPreview, toggleStage, stageAll, unstageAll, submitCommit,
     highlightSourceSet, highlightTargetSet, highlightVersion, highlightLoadingKey, highlightMeta,
     conflictHighlightSummary, firstLoadedHighlightSha,
     divergence, divergenceLoading, divergenceError, divergenceASet, divergenceBSet,

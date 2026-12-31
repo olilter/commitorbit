@@ -2,6 +2,7 @@ import { invoke } from '@tauri-apps/api/core'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import type {
   CommitDetail,
+  CommitDone,
   ConflictCommits,
   DiffResult,
   DivergenceResult,
@@ -12,6 +13,8 @@ import type {
   RepoChangedPayload,
   RepoInfo,
   UndoEntry,
+  UpdateResult,
+  WorktreeChanges,
   WorktreeOverview
 } from '../core/types'
 
@@ -51,6 +54,32 @@ export async function compareCommits(
 
 export async function fetchWorktreeOverview(path: string): Promise<WorktreeOverview> {
   return invoke<WorktreeOverview>('get_worktree_overview', { path })
+}
+
+// ---------- M5 提交工作台 ----------
+
+export async function fetchWorktreeChanges(path: string): Promise<WorktreeChanges> {
+  return invoke<WorktreeChanges>('get_worktree_changes', { path })
+}
+
+export async function stagePaths(path: string, paths: string[]): Promise<UpdateResult> {
+  return invoke<UpdateResult>('stage_paths', { path, paths })
+}
+
+export async function unstagePaths(path: string, paths: string[]): Promise<UpdateResult> {
+  return invoke<UpdateResult>('unstage_paths', { path, paths })
+}
+
+export async function stageAllPaths(path: string): Promise<UpdateResult> {
+  return invoke<UpdateResult>('stage_all', { path })
+}
+
+export async function unstageAllPaths(path: string): Promise<UpdateResult> {
+  return invoke<UpdateResult>('unstage_all', { path })
+}
+
+export async function commitWorktree(path: string, message: string): Promise<CommitDone> {
+  return invoke<CommitDone>('commit_worktree', { path, message })
 }
 
 export async function fetchWorktreeDiff(path: string, scope: 'all' | 'unstaged' | 'staged'): Promise<DiffResult> {

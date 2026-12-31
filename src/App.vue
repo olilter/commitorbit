@@ -77,8 +77,8 @@
         </button>
         <button class="tb-btn" @click="graphRef?.resetView()">回到最新</button>
         <button class="tb-btn" @click="graphRef?.clearOffsets()">重置排布</button>
-        <button class="tb-btn" :class="{ active: widePanel }" title="加宽右侧 Diff 面板" @click="widePanel = !widePanel">
-          {{ widePanel ? '恢复窄栏' : '加宽 Diff 栏' }}
+        <button class="tb-btn" :class="{ active: panelWide }" title="加宽右侧面板（选中工作区节点时自动加宽）" @click="widePanel = !widePanel">
+          {{ widePanel ? '恢复窄栏' : workbenchWide ? '已自动加宽' : '加宽 Diff 栏' }}
         </button>
       </div>
     </header>
@@ -110,7 +110,7 @@
     <main class="main-area">
       <CommitGraph ref="graphRef" />
 
-      <aside class="panel" :class="{ wide: widePanel }">
+      <aside class="panel" :class="{ wide: panelWide }">
         <!-- 持续可见的预检结果卡片（点击预检后立即看到，不随切换选区消失） -->
         <PrecheckList
           v-if="store.precheckResults.length"
@@ -198,22 +198,39 @@
             <button class="mini-btn" @click="store.clearSelection()">取消</button>
           </div>
 
-          <!-- 工作区虚拟节点 -->
+          <!-- 工作区虚拟节点：M5 提交工作台（压测/非本地模式仅保留只读 Diff） -->
           <template v-if="store.virtualSelectedKind === 'worktree'">
-            <div class="msg-box">工作区未提交改动（虚拟节点）</div>
-            <div class="meta-line">
-              已暂存 {{ store.worktree?.staged ?? 0 }} · 未暂存 {{ store.worktree?.unstaged ?? 0 }} · 未跟踪 {{ store.worktree?.untracked ?? 0 }}
-            </div>
-            <div v-if="store.worktree?.truncated" class="meta-line" style="color:#fbbf24">
-              状态输出超过 4MiB 已截断，以上仅为部分统计，行级 Diff 与合并判断不受影响。
-            </div>
-            <div class="seg-group diff-scope-group">
-              <button class="seg-btn" :class="{ on: store.worktreeScope === 'all' }" @click="store.setWorktreeScope('all')">全部 (vs HEAD)</button>
-              <button class="seg-btn" :class="{ on: store.worktreeScope === 'unstaged' }" @click="store.setWorktreeScope('unstaged')">未暂存</button>
-              <button class="seg-btn" :class="{ on: store.worktreeScope === 'staged' }" @click="store.setWorktreeScope('staged')">已暂存</button>
-            </div>
-            <DiffViewer :diff="store.activeDiff" :loading="store.activeDiffLoading" :error="store.activeDiffError" />
-            <div class="tip-box">外部执行 <code>git add</code>、<code>git stash</code> 或 <code>git commit</code> 后，监听 .git 变化会自动更新或移除这个虚线环节点。</div>
+            <template v-if="store.mode === 'local'">
+              <CommitWorkbench />
+              <details class="wt-diff-details">
+                <summary>完整工作区行级 Diff（全部 / 未暂存 / 已暂存）</summary>
+                <div class="meta-line">
+                  已暂存 {{ store.worktree?.staged ?? 0 }} · 未暂存 {{ store.worktree?.unstaged ?? 0 }} · 未跟踪 {{ store.worktree?.untracked ?? 0 }}
+                </div>
+                <div v-if="store.worktree?.truncated" class="meta-line" style="color:#fbbf24">
+                  状态输出超过 4MiB 已截断，以上仅为部分统计，行级 Diff 与合并判断不受影响。
+                </div>
+                <div class="seg-group diff-scope-group">
+                  <button class="seg-btn" :class="{ on: store.worktreeScope === 'all' }" @click="store.setWorktreeScope('all')">全部 (vs HEAD)</button>
+                  <button class="seg-btn" :class="{ on: store.worktreeScope === 'unstaged' }" @click="store.setWorktreeScope('unstaged')">未暂存</button>
+                  <button class="seg-btn" :class="{ on: store.worktreeScope === 'staged' }" @click="store.setWorktreeScope('staged')">已暂存</button>
+                </div>
+                <DiffViewer :diff="store.activeDiff" :loading="store.activeDiffLoading" :error="store.activeDiffError" />
+                <div class="tip-box">外部执行 <code>git add</code>、<code>git stash</code> 或 <code>git commit</code> 后，监听 .git 变化会自动更新或移除这个虚线环节点。</div>
+              </details>
+            </template>
+            <template v-else>
+              <div class="msg-box">工作区未提交改动（虚拟节点）</div>
+              <div class="meta-line">
+                已暂存 {{ store.worktree?.staged ?? 0 }} · 未暂存 {{ store.worktree?.unstaged ?? 0 }} · 未跟踪 {{ store.worktree?.untracked ?? 0 }}
+              </div>
+              <div class="seg-group diff-scope-group">
+                <button class="seg-btn" :class="{ on: store.worktreeScope === 'all' }" @click="store.setWorktreeScope('all')">全部 (vs HEAD)</button>
+                <button class="seg-btn" :class="{ on: store.worktreeScope === 'unstaged' }" @click="store.setWorktreeScope('unstaged')">未暂存</button>
+                <button class="seg-btn" :class="{ on: store.worktreeScope === 'staged' }" @click="store.setWorktreeScope('staged')">已暂存</button>
+              </div>
+              <DiffViewer :diff="store.activeDiff" :loading="store.activeDiffLoading" :error="store.activeDiffError" />
+            </template>
           </template>
 
           <!-- Stash 虚拟节点 -->
@@ -299,6 +316,7 @@ import PrecheckList from './components/PrecheckList.vue'
 import BranchPanel from './components/BranchPanel.vue'
 import DivergenceCard from './components/DivergenceCard.vue'
 import ConflictAttribution from './components/ConflictAttribution.vue'
+import CommitWorkbench from './components/CommitWorkbench.vue'
 import { WORKTREE_SHA } from './core/refresh'
 import type { PrecheckItem } from './stores/graph'
 import { useGraphStore } from './stores/graph'
@@ -312,6 +330,9 @@ function readLastRepoPath(): string {
 }
 const repoPath = ref(readLastRepoPath())
 const widePanel = ref(false)
+/** M5：选中工作区节点（提交工作台）时右栏自动加宽；其余面板仍由「加宽 Diff 栏」手动控制 */
+const workbenchWide = computed(() => store.mode === 'local' && store.virtualSelectedKind === 'worktree')
+const panelWide = computed(() => widePanel.value || workbenchWide.value)
 const branchPanelOpen = ref(false)
 const branchWrapRef = ref<HTMLDivElement | null>(null)
 const branchPreset = ref<{ startPoint?: string; targetSha?: string } | null>(null)
@@ -567,4 +588,8 @@ function formatTime(sec: number) {
 .pair-order { width: 22px; height: 22px; border-radius: 50%; background: #0f3d38; color: #5eead4; border: 1px solid #5eead4; display: flex; align-items: center; justify-content: center; font-weight: 700; font-size: 12px; flex-shrink: 0; }
 .pair-sha { font-size: 12.5px; color: #e2e8f0; font-weight: 600; }
 .pair-msg { font-size: 11px; color: #8b98ac; margin-top: 3px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wt-diff-details { margin-top: 10px; border-top: 1px solid #1f2430; padding-top: 8px; }
+.wt-diff-details > summary { cursor: pointer; font-size: 11.5px; color: #94a3b8; outline: none; user-select: none; }
+.wt-diff-details > summary:hover { color: #cbd5e1; }
+.wt-diff-details[open] > summary { margin-bottom: 8px; color: #cbd5e1; }
 </style>

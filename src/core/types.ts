@@ -102,6 +102,39 @@ export interface WorktreeOverview {
   truncated?: boolean
 }
 
+export interface WorktreeChanges {
+  entries: WorktreeChange[]
+  /** status 输出超过 4MiB 被截断：列表仅为部分结果 */
+  truncated: boolean
+  /** 空仓库（尚无任何提交）：首次提交与取消暂存走特殊语义 */
+  headUnborn: boolean
+}
+
+export interface WorktreeChange {
+  path: string
+  oldPath: string | null
+  /** porcelain v1 XY 的 X（暂存区状态字符，' ' 表示无暂存变化） */
+  indexStatus: string
+  /** porcelain v1 XY 的 Y（工作区状态字符） */
+  worktreeStatus: string
+}
+
+export interface UpdateResult {
+  info: RepoInfo
+  changes: WorktreeChanges
+}
+
+export interface CommitDone {
+  info: RepoInfo
+  oid: string
+  subject: string
+  files: number
+  insertions: number
+  deletions: number
+  /** 提交后检测到外部并发修改 HEAD/分支时给出说明（此时未登记撤销条目） */
+  note?: string | null
+}
+
 export interface MergePreview {
   clean: boolean
   alreadyUpToDate: boolean

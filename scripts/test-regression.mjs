@@ -18,10 +18,11 @@ const tmp = mkdtempSync(join(tmpdir(), 'co-store-test-'))
 const outFile = join(tmp, 'store-bundle.mjs')
 
 const GIT_EXPORTS = [
-  'analyzeDivergence', 'compareCommits', 'createBranch', 'createTag', 'fetchCommitDetail',
-  'fetchCommitDiff', 'fetchGraphPage', 'fetchStashDiff', 'fetchWorktreeDiff', 'fetchWorktreeOverview',
-  'findConflictCommits', 'getFileConflictSides', 'listUndoStack', 'openLocalRepository',
-  'previewMerge', 'refreshRepository', 'stopRepositoryWatch', 'switchBranch', 'undoLast'
+  'analyzeDivergence', 'commitWorktree', 'compareCommits', 'createBranch', 'createTag', 'fetchCommitDetail',
+  'fetchCommitDiff', 'fetchGraphPage', 'fetchStashDiff', 'fetchWorktreeChanges', 'fetchWorktreeDiff',
+  'fetchWorktreeOverview', 'findConflictCommits', 'getFileConflictSides', 'listUndoStack', 'openLocalRepository',
+  'previewMerge', 'refreshRepository', 'stageAllPaths', 'stagePaths', 'stopRepositoryWatch', 'switchBranch',
+  'undoLast', 'unstageAllPaths', 'unstagePaths'
 ]
 
 const mockGitSource = `
