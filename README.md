@@ -95,7 +95,7 @@ cd src-tauri; $env:Path = "$env:USERPROFILE\.cargo\bin;$env:Path"; cargo test --
 ## 测试与审查报告
 
 - **[docs/TEST_REPORT.md](docs/TEST_REPORT.md)**：测试与验收总报告——自动化测试矩阵（Rust 48 项单测、前端 8 组回归 + M5 136 项断言、M2 9 组、M4 11 项、15 万节点布局压测）、最新实测数据（Release 打开 10 万提交 ~0.48s、10 万提交仓提交 IPC ~0.96s、前端 JS gzip 75.25 kB 等）、专项安全边界验证与审查闭环记录。
-- **[docs/reviews/](docs/reviews/)**：八轮独立代码复审报告原文（`round1.md` ~ `round8.md`）。第八轮复审完全签收，最终基线 0 个待修缺陷（P1/P2/P3）；第九轮复审（M5）指出 R9-1~R9-6，已全部修复并补回归，待第十轮复核。
+- **[docs/reviews/](docs/reviews/)**：十轮独立代码复审报告原文（`round1.md` ~ `round10.md`）。第八轮复审完全签收（0 待修缺陷）；第九轮（M5）指出 2 项 P2（R9-1、R9-2）+ 4 项 P3（R9-3~R9-6），已全部修复（`484eaf8`）并补回归；**第十轮复审完全签收：R9-1~R9-6 全部关闭，0 个新增 P1/P2/P3 待修缺陷，M5 正式关闭**。
 
 ## 已实现（M1 里程碑）
 - 三层 Canvas 高性能渲染 + LOD 缩放降级 + 标签池复用
@@ -128,6 +128,7 @@ cd src-tauri; $env:Path = "$env:USERPROFILE\.cargo\bin;$env:Path"; cargo test --
 - **M5 前端（`CommitWorkbench.vue` + `stores/graph.ts` + `App.vue`）**：选中 `UNCOMMITTED` 节点后右栏升级为提交工作台（自动加宽）：文件列表（复选框立即暂存/取消暂存，后端返回的 `changes` 覆盖本地状态，非乐观翻转；状态徽标如「暂存:修改 · 工作区:修改」；重命名显示旧→新路径；预览统计 `+N −M`；超过 200 行折叠提示「还有 N 项」）、本次提交预览（复用 `DiffViewer` 渲染 `get_worktree_diff(scope="staged")`）、提交信息框（标题联想 datalist 取最近 50 条去重提交标题、`Ctrl+Enter` 提交、按仓库路径保存草稿且 watcher 刷新不清空、切仓库才换草稿）、底部按钮（提交 / 全部暂存 / 全部取消暂存）与内联错误条 / 成功提示（短 sha + subject + 文件数/增删行）。原「全部/未暂存/已暂存」工作区 Diff 收进可折叠详情区。提交成功前缀增量前插新节点（旧节点屏幕零位移）、清空输入、保留 `UNCOMMITTED` 选区；失败保留草稿与暂存态、不刷新不跳选区。压测/非本地模式不渲染提交入口。顶栏「撤销 ↩」可直接撤销提交（label 形如 `提交 "subject"`）。
 - **M5 测试**：Rust 新增 R1–R17 共 19 项单测（总数 29 → **48**，含截断 `stagedCount` 精确统计单测）与 M5 IPC camelCase 往返；前端新增 `npm run test:m5`（`scripts/test-m5.mjs`，136 项断言：F1–F7 真实 Pinia store + Mock IPC、F8 真实 `CommitWorkbench.vue` 经 `@vue/compiler-sfc` 编译 + `vue/server-renderer` 服务端渲染断言、F9/F9b 自定义渲染器挂载模拟浏览器原生翻转复选框后失败回滚/成功保持、F10 截断 `stagedCount` 解耦）。
 - **第九轮复审修复（R9-1~R9-6）**：① detached HEAD 提交后外部在提交顶端建分支并切过去，撤销不再误将符号 HEAD 改写为裸 OID——预检与执行前均校验 HEAD 仍游离，否则 `HEAD_DRIFTED` 并保留栈顶（R17）；② 复选框 `onToggle` 在 `toggleStage` 结束后按 store 真实状态显式回写 `el.checked`，失败时 DOM 勾选态回到原状（F9/F9b）；③ 重开同一仓库（A→A）保留正在编辑的提交草稿（F3）；④ `get_worktree_changes` 新增 `stagedCount`，4MiB 截断时由 `git diff --cached --name-only -z -M` 精确统计，前端 `stagedCount` 优先采用，截断也不会误禁提交（Rust 单测 + F10）；⑤ AGENTS 数字同步（gzip 75.25KB、25 个 IPC 命令）；⑥ 修复提交 `484eaf8` 之后重建 Release EXE；另修正 TEST_REPORT 存量表述矛盾（O-1）。
+- **第十轮复审（R10）签收**：对 R9-1~R9-6 逐项核验全部关闭——独立变异测试证实 R17（撤掉「HEAD 仍游离」校验后撤销确实会把符号 HEAD 写成裸 OID）、F9/F9b（删掉 `onToggle` 回写后勾选框失败态考点恰好失败）、F10（改回按 entries 统计后 4 条断言失败）均非空转；基准全绿（Rust 48 项、`test:m5` 136 断言、gzip 75.25 kB、`clippy` 0 警告），**0 个新增待修缺陷（P1/P2/P3）**，仅余 5 条无需改业务代码的观察项。报告见 [docs/reviews/round10.md](docs/reviews/round10.md)，第九轮报告见 [docs/reviews/round9.md](docs/reviews/round9.md)。
 
 ## 代码审查加固（P1 / P2 / P3）
 
@@ -147,4 +148,4 @@ cd src-tauri; $env:Path = "$env:USERPROFILE\.cargo\bin;$env:Path"; cargo test --
 > **产品原则**：CommitOrbit 始终是**纯本地、零外部服务依赖的轻量单文件桌面工具**（双击 EXE 即用，不要求联网或运行其他服务）。
 > 原「对接 CodeHub 云端 API 拉取 PR」与「接入 Ollama 本地大模型解释冲突」方案已于 2026-12-31 **明确废弃**。「为什么会分叉 / 为什么会冲突」全部改由**确定性本地算法**回答。
 >
-> **截至 2026-12-31，规划中的 M1 → M5 五个里程碑已全部实现**（M5 为星轨内提交工作台：`build` / `test:layout` / `test:m2` / `test:m4` 11 项 / `test:regression` 8 组 / `test:m5` 136 断言 / `cargo test` 48 项 / `clippy` 0 警告全绿；第九轮复审 R9-1~R9-6 已修复；Release EXE 已在全部代码定稿后重建；**第十轮独立复核与交互截图待补充**）。前八个阶段的代码审查加固记录如下：M2 之后第二轮复审 NEW-1/2/3 与 R-1/R-2/R-3、第三轮复审 NEW-4/NEW-5/NEW-6、第四轮复审 R4-1~R4-4、第六轮复审 R6-1~R6-3、第七轮复审 R7-1 均已修复并补回归测试；**第八轮复审完全签收，R7-1 关闭**。
+> **截至 2026-12-31，规划中的 M1 → M5 五个里程碑已全部实现**（M5 为星轨内提交工作台：`build` / `test:layout` / `test:m2` / `test:m4` 11 项 / `test:regression` 8 组 / `test:m5` 136 断言 / `cargo test` 48 项 / `clippy` 0 警告全绿；第九轮复审 R9-1~R9-6 已修复（`484eaf8`）；**第十轮独立复审完全签收（R9-1~R9-6 全部关闭、0 个新增待修缺陷，M5 关闭）**；Release EXE 已在全部代码定稿后重建；**仅余 GUI 交互截图待补充**）。前八个阶段的代码审查加固记录如下：M2 之后第二轮复审 NEW-1/2/3 与 R-1/R-2/R-3、第三轮复审 NEW-4/NEW-5/NEW-6、第四轮复审 R4-1~R4-4、第六轮复审 R6-1~R6-3、第七轮复审 R7-1 均已修复并补回归测试；**第八轮复审完全签收，R7-1 关闭**。
