@@ -79,6 +79,27 @@ pub struct WorktreeOverview {
     pub truncated: bool,
 }
 
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WorktreeChange {
+    pub path: String,
+    pub old_path: Option<String>,
+    /// porcelain v1 XY 的 X（暂存区状态：' '=无, M/A/D/R/C/U/? 等）
+    pub index_status: String,
+    /// porcelain v1 XY 的 Y（工作区状态）
+    pub worktree_status: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorktreeChanges {
+    pub entries: Vec<WorktreeChange>,
+    /// status 输出超过 4MiB 被截断时为 true（仅列出已解析部分）
+    pub truncated: bool,
+    /// 空仓库（尚无任何提交）时为 true，供前端提示首次提交与取消暂存回退策略
+    pub head_unborn: bool,
+}
+
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MergePreview {
@@ -541,7 +562,7 @@ fn run_diff_and_parse(
     })
 }
 
-fn parse_numstat_z_vec(bytes: &[u8]) -> Vec<(String, i64, i64)> {
+pub(crate) fn parse_numstat_z_vec(bytes: &[u8]) -> Vec<(String, i64, i64)> {
     let text = String::from_utf8_lossy(bytes);
     let tokens: Vec<&str> = text.split('\0').collect();
     let mut out = Vec::new();
@@ -729,6 +750,78 @@ fn parse_worktree_overview(out: &GitOut) -> Result<WorktreeOverview, String> {
         untracked,
         untracked_paths,
         truncated: out.capped,
+    })
+}
+
+/// 解析 `git status --porcelain=v1 -z -uall` 输出。
+/// `-z` 下每条记录形如 `XY path\0`；重命名/复制条目（X 或 Y 为 R/C）在 path 之后再跟一个 NUL 分隔的原路径
+/// —— 即 `XY new_path\0old_path\0`（字段顺序与普通输出相反：先新路径后旧路径）。
+pub(crate) fn parse_status_z(bytes: &[u8]) -> Vec<WorktreeChange> {
+    let text = String::from_utf8_lossy(bytes);
+    let tokens: Vec<&str> = text.split('\0').collect();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let rec = tokens[i];
+        i += 1;
+        if rec.len() < 4 {
+            continue;
+        }
+        let b = rec.as_bytes();
+        if b[2] != b' ' {
+            continue;
+        }
+        let x = b[0] as char;
+        let y = b[1] as char;
+        let path = &rec[3..];
+        if path.is_empty() {
+            continue;
+        }
+        let mut old_path = None;
+        if x == 'R' || x == 'C' || y == 'R' || y == 'C' {
+            if i < tokens.len() && !tokens[i].is_empty() {
+                old_path = Some(tokens[i].to_string());
+            }
+            i += 1;
+        }
+        out.push(WorktreeChange {
+            path: path.to_string(),
+            old_path,
+            index_status: x.to_string(),
+            worktree_status: y.to_string(),
+        });
+    }
+    out
+}
+
+/// 仓库是否处于「尚无任何提交」（unborn HEAD）状态。
+pub(crate) fn is_head_unborn(repo_path: &str) -> bool {
+    match run_git_small(repo_path, &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]) {
+        Ok(o) => o.code != 0,
+        Err(_) => false,
+    }
+}
+
+pub fn worktree_changes_inner(repo_path: &str) -> Result<WorktreeChanges, String> {
+    worktree_changes_with_limit(repo_path, 4 * 1024 * 1024)
+}
+
+fn worktree_changes_with_limit(repo_path: &str, max_bytes: usize) -> Result<WorktreeChanges, String> {
+    let args: Vec<String> = ["status", "--porcelain=v1", "-z", "--untracked-files=all"]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    let out = run_git_capped(repo_path, &args, max_bytes, GIT_DEFAULT_TIMEOUT, true)?;
+    // 与 worktree_overview 相同：capped 时子进程被 kill，非零退出码属预期，仍返回部分解析结果
+    if out.code != 0 && !out.capped {
+        return Err(format!("扫描工作区文件状态失败: {}", out.stderr));
+    }
+    let entries = parse_status_z(&out.stdout);
+    let head_unborn = is_head_unborn(repo_path);
+    Ok(WorktreeChanges {
+        entries,
+        truncated: out.capped,
+        head_unborn,
     })
 }
 
@@ -935,6 +1028,13 @@ pub async fn compare_commits(
 #[tauri::command]
 pub async fn get_worktree_overview(path: String) -> Result<WorktreeOverview, String> {
     tauri::async_runtime::spawn_blocking(move || worktree_overview_inner(&path))
+        .await
+        .map_err(|e| format!("后台任务失败: {e}"))?
+}
+
+#[tauri::command]
+pub async fn get_worktree_changes(path: String) -> Result<WorktreeChanges, String> {
+    tauri::async_runtime::spawn_blocking(move || worktree_changes_inner(&path))
         .await
         .map_err(|e| format!("后台任务失败: {e}"))?
 }
@@ -1377,5 +1477,94 @@ mod tests {
         assert!(!prev.clean, "P1-1 回归：超过 4MiB 的冲突预检绝不能判 clean=true");
         assert!(prev.truncated, "capped 或超时降级时必须标记 truncated=true");
         assert!(!prev.already_up_to_date);
+    }
+
+    // ---------- M5：工作区文件级状态解析（R1） ----------
+
+    #[test]
+    fn status_z_parses_plain_and_rename() {
+        let raw: &[u8] = b"M  staged.txt\0 M unstaged.txt\0MM both.txt\0?? new.txt\0A  added.txt\0D  deleted.txt\0R  new-name.txt\0old-name.txt\0 R wt-new.txt\0wt-old.txt\0";
+        let entries = parse_status_z(raw);
+        assert_eq!(entries.len(), 8, "重命名只产出一条记录: {entries:?}");
+
+        let find = |p: &str| entries.iter().find(|e| e.path == p).unwrap_or_else(|| panic!("missing {p} in {entries:?}"));
+
+        let m_staged = find("staged.txt");
+        assert_eq!((m_staged.index_status.as_str(), m_staged.worktree_status.as_str()), ("M", " "));
+        assert_eq!(m_staged.old_path, None);
+
+        let m_wt = find("unstaged.txt");
+        assert_eq!((m_wt.index_status.as_str(), m_wt.worktree_status.as_str()), (" ", "M"));
+
+        let mm = find("both.txt");
+        assert_eq!((mm.index_status.as_str(), mm.worktree_status.as_str()), ("M", "M"));
+
+        let untracked = find("new.txt");
+        assert_eq!((untracked.index_status.as_str(), untracked.worktree_status.as_str()), ("?", "?"));
+        assert_eq!(untracked.old_path, None);
+
+        let added = find("added.txt");
+        assert_eq!((added.index_status.as_str(), added.worktree_status.as_str()), ("A", " "));
+        let deleted = find("deleted.txt");
+        assert_eq!((deleted.index_status.as_str(), deleted.worktree_status.as_str()), ("D", " "));
+
+        let renamed = find("new-name.txt");
+        assert_eq!((renamed.index_status.as_str(), renamed.worktree_status.as_str()), ("R", " "));
+        assert_eq!(renamed.old_path.as_deref(), Some("old-name.txt"));
+        assert!(entries.iter().all(|e| e.path != "old-name.txt"), "旧路径不得单独成为一条记录");
+
+        let wt_renamed = find("wt-new.txt");
+        assert_eq!(wt_renamed.old_path.as_deref(), Some("wt-old.txt"));
+        assert_eq!((wt_renamed.index_status.as_str(), wt_renamed.worktree_status.as_str()), (" ", "R"));
+    }
+
+    #[test]
+    fn worktree_changes_real_status_rename_unborn_and_truncated() {
+        // 真实仓库：重命名（staged）+ 未暂存修改 + 未跟踪，验证 -z 配对与状态字段
+        let tr = make_repo();
+        let dir = &tr.path;
+        let p = dir.to_string_lossy().to_string();
+        git(dir, &["mv", "hello.txt", "renamed.txt"]);
+        fs::write(dir.join("renamed.txt"), "line1\nline2\nline3\nwt edit\n").unwrap();
+        fs::write(dir.join("untracked file.txt"), "u\n").unwrap();
+        let res = worktree_changes_inner(&p).unwrap();
+        assert!(!res.head_unborn);
+        assert!(!res.truncated);
+        let ren = res.entries.iter().find(|e| e.path == "renamed.txt").expect("renamed entry");
+        assert_eq!(ren.old_path.as_deref(), Some("hello.txt"));
+        assert_eq!(ren.index_status, "R");
+        assert_eq!(ren.worktree_status, "M");
+        let untracked = res.entries.iter().find(|e| e.path == "untracked file.txt").expect("untracked entry");
+        assert_eq!(untracked.index_status, "?");
+        assert_eq!(untracked.worktree_status, "?");
+        assert!(res.entries.iter().all(|e| e.path != "hello.txt"), "旧路径不单独出现");
+
+        // 4MiB 级别截断：注入较小上限后应返回 truncated=true 且仍有部分条目（绝不报 Err）
+        for i in 0..500usize {
+            let name = format!("u{i:04}-{}.txt", "b".repeat(180));
+            fs::write(dir.join(name), b"x\n").unwrap();
+        }
+        let capped = worktree_changes_with_limit(&p, 16 * 1024).expect("超上限 status 必须返回 Ok 部分结果");
+        assert!(capped.truncated, "超过注入上限必须标记 truncated");
+        assert!(!capped.entries.is_empty() && capped.entries.len() < 500);
+
+        // 空仓库：head_unborn=true，暂存的新文件为 A （index 有值）
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let empty = std::env::temp_dir().join(format!("commitorbit-unborn-{}-{nanos}", std::process::id()));
+        fs::create_dir_all(&empty).unwrap();
+        git(&empty, &["init", "-q", "-b", "main"]);
+        fs::write(empty.join("first.txt"), "hello\n").unwrap();
+        let empty_p = empty.to_string_lossy().to_string();
+        let unborn = worktree_changes_inner(&empty_p).unwrap();
+        assert!(unborn.head_unborn, "空仓库必须 head_unborn=true");
+        assert_eq!(unborn.entries.len(), 1);
+        assert_eq!(unborn.entries[0].path, "first.txt");
+        assert_eq!(unborn.entries[0].index_status, "?");
+        git(&empty, &["add", "first.txt"]);
+        let staged = worktree_changes_inner(&empty_p).unwrap();
+        assert!(staged.head_unborn);
+        assert_eq!(staged.entries[0].index_status, "A");
+        assert_eq!(staged.entries[0].worktree_status, " ");
+        let _ = fs::remove_dir_all(&empty);
     }
 }

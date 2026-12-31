@@ -13,7 +13,9 @@ use std::os::windows::process::CommandExt;
 use serde::Serialize;
 use tauri::State;
 
-use crate::git_cli::{resolve_commit, validate_rev};
+use crate::git_cli::{
+    is_head_unborn, parse_numstat_z_vec, resolve_commit, validate_rev, worktree_changes_inner, WorktreeChanges,
+};
 use crate::graph::{AppState, RepoInfo};
 
 #[cfg(target_os = "windows")]
@@ -21,6 +23,9 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 const OP_TIMEOUT: Duration = Duration::from_secs(25);
 const SHORT_TIMEOUT: Duration = Duration::from_secs(8);
+/// M5：提交可能触发较慢的 pre-commit / commit-msg hooks，单独给足 60 秒
+const COMMIT_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_COMMIT_MESSAGE_CHARS: usize = 4000;
 const MAX_UNDO_ENTRIES: usize = 50;
 
 // ---------- 数据结构 ----------
@@ -70,6 +75,27 @@ pub struct UndoEntry {
     pub expected_head_oid: Option<String>,
     pub changes: Vec<RefSnapshot>,
     pub created_at: i64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateResult {
+    pub info: RepoInfo,
+    pub changes: WorktreeChanges,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommitDone {
+    pub info: RepoInfo,
+    pub oid: String,
+    pub subject: String,
+    pub files: usize,
+    pub insertions: usize,
+    pub deletions: usize,
+    /// 提交后检测到外部并发修改 HEAD/分支时给出说明（此时不登记撤销条目，避免回退误伤外部提交）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 pub(crate) struct CmdOut {
@@ -136,22 +162,60 @@ pub(crate) fn run_git_ops(
     timeout: Duration,
     max_stdout: usize,
 ) -> Result<CmdOut, OpsError> {
+    run_git_ops_inner(repo_path, args, timeout, max_stdout, None)
+}
+
+/// 与 `run_git_ops` 相同，但把 `stdin_data` 写入子进程标准输入（如 `git commit -F -` 提交信息走 stdin，避免命令行参数长度/编码限制）。
+pub(crate) fn run_git_ops_with_stdin(
+    repo_path: &str,
+    args: &[String],
+    timeout: Duration,
+    max_stdout: usize,
+    stdin_data: &[u8],
+) -> Result<CmdOut, OpsError> {
+    run_git_ops_inner(repo_path, args, timeout, max_stdout, Some(stdin_data))
+}
+
+fn run_git_ops_inner(
+    repo_path: &str,
+    args: &[String],
+    timeout: Duration,
+    max_stdout: usize,
+    stdin_data: Option<&[u8]>,
+) -> Result<CmdOut, OpsError> {
     let mut cmd = Command::new("git");
     cmd.current_dir(repo_path)
         .args(["--no-pager", "-c", "core.quotepath=false", "-c", "color.ui=false"])
         .args(args)
-        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_EDITOR", "true")
         .env("LC_ALL", "C");
+    if stdin_data.is_some() {
+        cmd.stdin(Stdio::piped());
+    } else {
+        cmd.stdin(Stdio::null());
+    }
     #[cfg(target_os = "windows")]
     cmd.creation_flags(CREATE_NO_WINDOW);
 
     let mut child = cmd
         .spawn()
         .map_err(|e| OpsError::git(format!("无法启动 git（请确认 Git 已安装并在 PATH 中）: {e}")))?;
+
+    // stdin 写入放在独立线程：数据量很小（提交信息 ≤ 4000 字符），写完后 drop 关闭管道即 EOF；
+    // 子进程提前退出或超时被杀时写入失败直接忽略，不会阻塞主循环的超时轮询。
+    if let Some(data) = stdin_data {
+        if let Some(mut pipe) = child.stdin.take() {
+            let owned = data.to_vec();
+            std::thread::spawn(move || {
+                use std::io::Write;
+                let _ = pipe.write_all(&owned);
+                let _ = pipe.flush();
+            });
+        }
+    }
 
     let out_pipe = child.stdout.take().ok_or_else(|| OpsError::git("无法读取 git stdout"))?;
     let err_pipe = child.stderr.take().ok_or_else(|| OpsError::git("无法读取 git stderr"))?;
@@ -591,6 +655,10 @@ pub(crate) fn create_tag_inner(
 // ---------- M3-B：全局 Undo 快照（仅撤销本工具发起的写操作） ----------
 
 fn validate_internal_ref_name(ref_full_name: &str) -> Result<(), OpsError> {
+    // 游离 HEAD 上的提交撤销以 "HEAD" 作为移动目标（配合 update-ref --no-deref，不会顺着 HEAD 动分支）
+    if ref_full_name == "HEAD" {
+        return Ok(());
+    }
     if !ref_full_name.starts_with("refs/")
         || ref_full_name.starts_with('-')
         || ref_full_name.contains('\0')
@@ -653,22 +721,37 @@ fn check_snapshot_cas(repo_path: &str, snap: &RefSnapshot) -> Result<(), OpsErro
 fn apply_snapshot_undo(repo_path: &str, snap: &RefSnapshot) -> Result<(), OpsError> {
     let expected_new = snap.new_oid.as_deref().ok_or_else(|| OpsError::git("撤销记录缺少 new_oid，无法执行 CAS 回退"))?;
     validate_hex_oid(expected_new)?;
-    let out = match snap.old_oid.as_deref() {
-        Some(old) => {
-            validate_hex_oid(old)?;
-            run_git_strs(
-                repo_path,
-                &["update-ref", &snap.ref_full_name, old, expected_new],
-                OP_TIMEOUT,
-                2 * 1024 * 1024,
-            )?
-        }
-        None => run_git_strs(
+    let out = if snap.ref_full_name == "HEAD" {
+        // 游离 HEAD 回退必须带 --no-deref：普通 update-ref HEAD 会顺着符号引用移动其指向的分支
+        let old = snap
+            .old_oid
+            .as_deref()
+            .ok_or_else(|| OpsError::git("撤销记录缺少 old_oid，无法回退游离 HEAD"))?;
+        validate_hex_oid(old)?;
+        run_git_strs(
             repo_path,
-            &["update-ref", "-d", &snap.ref_full_name, expected_new],
+            &["update-ref", "--no-deref", "HEAD", old, expected_new],
             OP_TIMEOUT,
             2 * 1024 * 1024,
-        )?,
+        )?
+    } else {
+        match snap.old_oid.as_deref() {
+            Some(old) => {
+                validate_hex_oid(old)?;
+                run_git_strs(
+                    repo_path,
+                    &["update-ref", &snap.ref_full_name, old, expected_new],
+                    OP_TIMEOUT,
+                    2 * 1024 * 1024,
+                )?
+            }
+            None => run_git_strs(
+                repo_path,
+                &["update-ref", "-d", &snap.ref_full_name, expected_new],
+                OP_TIMEOUT,
+                2 * 1024 * 1024,
+            )?,
+        }
     };
     if out.code != 0 {
         // CAS 值不匹配导致的 cannot lock ref 与普通锁占用区分开
@@ -983,6 +1066,401 @@ pub async fn create_tag(
     .map_err(|e| OpsError::git(format!("后台任务失败: {e}")))?
 }
 
+// ---------- M5：工作区暂存 / 提交工作台 ----------
+
+/// 文件路径安全校验：拒绝空路径、NUL、绝对路径与 `..` 路径段；不执行任何 git 子进程。
+/// 合法路径随后统一放在 `--` 之后并配合全局 `--literal-pathspecs` 原样传给 git（不当通配符、不当选项）。
+pub(crate) fn validate_worktree_path(path: &str) -> Result<(), OpsError> {
+    if path.is_empty() {
+        return Err(OpsError::new("INVALID_PATH", "文件路径不能为空。"));
+    }
+    if path.contains('\0') {
+        return Err(OpsError::new("INVALID_PATH", "文件路径包含非法 NUL 字符，已拒绝。"));
+    }
+    let bytes = path.as_bytes();
+    let is_abs = path.starts_with('/') || path.starts_with('\\') || (bytes.len() >= 2 && bytes[1] == b':');
+    if is_abs {
+        return Err(OpsError::new(
+            "INVALID_PATH",
+            format!("仅允许仓库内的相对路径，已拒绝绝对路径：{path}"),
+        ));
+    }
+    if path.split(['/', '\\']).any(|seg| seg == "..") {
+        return Err(OpsError::new(
+            "INVALID_PATH",
+            format!("文件路径不能包含 '..' 路径段，已拒绝：{path}"),
+        ));
+    }
+    if path.split(['/', '\\']).all(|seg| seg.is_empty() || seg == ".") {
+        return Err(OpsError::new("INVALID_PATH", format!("非法的文件路径：{path}")));
+    }
+    Ok(())
+}
+
+fn validate_paths_list(paths: &[String]) -> Result<(), OpsError> {
+    if paths.is_empty() {
+        return Err(OpsError::new("INVALID_PATH", "未指定要操作的文件路径（路径列表为空），已拒绝。"));
+    }
+    for p in paths {
+        validate_worktree_path(p)?;
+    }
+    Ok(())
+}
+
+/// 写操作统一守卫：必须已在工作台打开仓库会话（压测/未打开一律拒绝），并串行化本工具写操作。
+fn with_open_session<T>(
+    st: &AppState,
+    path: &str,
+    f: impl FnOnce(&AppState, &str) -> Result<T, OpsError>,
+) -> Result<T, OpsError> {
+    let canonical = require_open_session(st, path)?;
+    let _guard = st.op_lock.lock().map_err(|_| OpsError::git("写操作锁错误"))?;
+    f(st, &canonical)
+}
+
+fn finish_update(st: &AppState, canonical_path: &str) -> Result<UpdateResult, OpsError> {
+    let info = st.reload_info(canonical_path).map_err(OpsError::git)?;
+    let changes = worktree_changes_inner(canonical_path).map_err(OpsError::git)?;
+    Ok(UpdateResult { info, changes })
+}
+
+pub(crate) fn stage_paths_inner(st: &AppState, canonical_path: &str, paths: &[String]) -> Result<UpdateResult, OpsError> {
+    // 先整体校验再执行：任何一个非法路径都不会触发 git 子进程
+    validate_paths_list(paths)?;
+    for p in paths {
+        let args: Vec<String> = vec![
+            "--literal-pathspecs".into(),
+            "add".into(),
+            "--".into(),
+            p.clone(),
+        ];
+        let out = run_git_ops(canonical_path, &args, OP_TIMEOUT, 2 * 1024 * 1024)?;
+        if out.code != 0 {
+            return Err(classify_failure(&format!("暂存文件 {p}"), &out));
+        }
+    }
+    finish_update(st, canonical_path)
+}
+
+pub(crate) fn unstage_paths_inner(st: &AppState, canonical_path: &str, paths: &[String]) -> Result<UpdateResult, OpsError> {
+    validate_paths_list(paths)?;
+    let unborn = is_head_unborn(canonical_path);
+    for p in paths {
+        let args: Vec<String> = if unborn {
+            // 空仓库（还没有任何提交）没有 HEAD 可 restore，只能把条目从 index 移除（工作区文件保留）
+            vec![
+                "--literal-pathspecs".into(),
+                "rm".into(),
+                "--cached".into(),
+                "-q".into(),
+                "--".into(),
+                p.clone(),
+            ]
+        } else {
+            vec![
+                "--literal-pathspecs".into(),
+                "restore".into(),
+                "--staged".into(),
+                "--".into(),
+                p.clone(),
+            ]
+        };
+        let out = run_git_ops(canonical_path, &args, OP_TIMEOUT, 2 * 1024 * 1024)?;
+        if out.code != 0 {
+            return Err(classify_failure(&format!("取消暂存 {p}"), &out));
+        }
+    }
+    finish_update(st, canonical_path)
+}
+
+pub(crate) fn stage_all_inner(st: &AppState, canonical_path: &str) -> Result<UpdateResult, OpsError> {
+    // 与 Git 语义一致：尊重 .gitignore，新增/修改/删除全部纳入暂存区
+    let args: Vec<String> = vec!["--literal-pathspecs".into(), "add".into(), "-A".into()];
+    let out = run_git_ops(canonical_path, &args, OP_TIMEOUT, 2 * 1024 * 1024)?;
+    if out.code != 0 {
+        return Err(classify_failure("全部暂存", &out));
+    }
+    finish_update(st, canonical_path)
+}
+
+pub(crate) fn unstage_all_inner(st: &AppState, canonical_path: &str) -> Result<UpdateResult, OpsError> {
+    if is_head_unborn(canonical_path) {
+        let args: Vec<String> = vec![
+            "--literal-pathspecs".into(),
+            "rm".into(),
+            "-r".into(),
+            "--cached".into(),
+            "-q".into(),
+            "--".into(),
+            ".".into(),
+        ];
+        let out = run_git_ops(canonical_path, &args, OP_TIMEOUT, 2 * 1024 * 1024)?;
+        // index 本来就是空的时候 git rm 会报 "pathspec '.' did not match any files"，等价于无事可做
+        if out.code != 0 && !out.stderr.contains("did not match any files") {
+            return Err(classify_failure("全部取消暂存", &out));
+        }
+    } else {
+        let args: Vec<String> = vec![
+            "--literal-pathspecs".into(),
+            "restore".into(),
+            "--staged".into(),
+            "--".into(),
+            ".".into(),
+        ];
+        let out = run_git_ops(canonical_path, &args, OP_TIMEOUT, 2 * 1024 * 1024)?;
+        if out.code != 0 {
+            return Err(classify_failure("全部取消暂存", &out));
+        }
+    }
+    finish_update(st, canonical_path)
+}
+
+/// 仓库是否处于合并 / 变基 / 拣选中间态：此时提交可能把「半个合并」固化进历史，直接阻断。
+fn repo_in_merge_state(canonical_path: &str) -> Result<bool, OpsError> {
+    let out = run_git_strs(canonical_path, &["rev-parse", "--absolute-git-dir"], SHORT_TIMEOUT, 64 * 1024)?;
+    if out.code != 0 {
+        return Ok(false);
+    }
+    let git_dir = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if git_dir.is_empty() {
+        return Ok(false);
+    }
+    let gd = std::path::Path::new(&git_dir);
+    Ok(gd.join("MERGE_HEAD").exists()
+        || gd.join("rebase-merge").exists()
+        || gd.join("rebase-apply").exists()
+        || gd.join("CHERRY_PICK_HEAD").exists())
+}
+
+/// 读取提交统计（files / insertions / deletions）：独立 `--numstat -z`，二进制文件行数按 0 计。
+fn commit_stats(canonical_path: &str, oid: &str) -> (usize, usize, usize) {
+    let args: Vec<String> = vec![
+        "show".into(),
+        "--format=".into(),
+        "--numstat".into(),
+        "-z".into(),
+        "--no-ext-diff".into(),
+        oid.to_string(),
+        "--".into(),
+    ];
+    let Ok(out) = run_git_ops(canonical_path, &args, OP_TIMEOUT, 8 * 1024 * 1024) else {
+        return (0, 0, 0);
+    };
+    if out.code != 0 {
+        return (0, 0, 0);
+    }
+    let entries = parse_numstat_z_vec(&out.stdout);
+    let files = entries.len();
+    let insertions = entries.iter().map(|(_, a, _)| (*a).max(0) as usize).sum();
+    let deletions = entries.iter().map(|(_, _, d)| (*d).max(0) as usize).sum();
+    (files, insertions, deletions)
+}
+
+/// 新提交的第一父是否等于提交前快照（根提交则要求没有父提交），用于外部并发提交的竞态校验。
+fn first_parent_matches(canonical_path: &str, new_oid: &str, prev_head_oid: Option<&str>) -> bool {
+    let Ok(out) = run_git_strs(canonical_path, &["rev-list", "--parents", "-n", "1", new_oid], SHORT_TIMEOUT, 64 * 1024)
+    else {
+        return false;
+    };
+    if out.code != 0 {
+        return false;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut parts = text.split_whitespace();
+    let Some(self_oid) = parts.next() else { return false };
+    if self_oid != new_oid {
+        return false;
+    }
+    match prev_head_oid {
+        Some(prev) => parts.next() == Some(prev),
+        None => parts.next().is_none(),
+    }
+}
+
+pub(crate) fn commit_worktree_inner(st: &AppState, canonical_path: &str, message: &str) -> Result<CommitDone, OpsError> {
+    // 1) 提交信息校验：trim 后为空 / 超长或含 NUL 直接拒绝，不启动 git
+    if message.trim().is_empty() {
+        return Err(OpsError::new("EMPTY_MESSAGE", "请输入提交信息。"));
+    }
+    if message.contains('\0') || message.chars().count() > MAX_COMMIT_MESSAGE_CHARS {
+        return Err(OpsError::new(
+            "MESSAGE_TOO_LONG",
+            format!("提交信息过长（上限 {MAX_COMMIT_MESSAGE_CHARS} 字符）或包含非法 NUL 字符，请精简后重试。"),
+        ));
+    }
+
+    // 2) 合并 / 变基 / 拣选中间态阻断
+    if repo_in_merge_state(canonical_path)? {
+        return Err(OpsError::new(
+            "REPO_IN_MERGE_STATE",
+            "仓库正处于合并/变基/拣选中间态，请先在终端完成或中止后再提交。",
+        ));
+    }
+
+    // 3) 暂存区必须非空：git diff --cached --quiet 退出码 0 = 无暂存差异
+    let staged = run_git_strs(canonical_path, &["diff", "--cached", "--quiet"], OP_TIMEOUT, 64 * 1024)?;
+    if staged.code == 0 {
+        return Err(OpsError::new("NOTHING_STAGED", "没有已暂存的改动，请先勾选要提交的文件。"));
+    }
+    if staged.code != 1 {
+        return Err(classify_failure("检查暂存区", &staged));
+    }
+
+    let (prev_head_ref, prev_head_oid) = head_snapshot(canonical_path);
+
+    // 4) git commit -F -：提交信息走 stdin，多行原样落库（不跳过任何用户 hooks）
+    let mut input = message.to_string();
+    if !input.ends_with('\n') {
+        input.push('\n');
+    }
+    let args: Vec<String> = vec!["commit".into(), "-F".into(), "-".into()];
+    let out = match run_git_ops_with_stdin(canonical_path, &args, COMMIT_TIMEOUT, 2 * 1024 * 1024, input.as_bytes()) {
+        Ok(o) => o,
+        Err(e) if e.code == "TIMEOUT" => {
+            return Err(OpsError::new(
+                "COMMIT_TIMEOUT",
+                format!(
+                    "提交超时（超过 {} 秒），可能被 pre-commit / commit-msg 等 hook 阻塞；仓库未被修改。",
+                    COMMIT_TIMEOUT.as_secs()
+                ),
+            ));
+        }
+        Err(e) => return Err(e),
+    };
+
+    if out.code != 0 {
+        let stderr = trim_cap(strip_ansi(&out.stderr).trim().to_string(), 4000);
+        let lower = stderr.to_lowercase();
+        if stderr.contains("Please tell me who you are")
+            || lower.contains("unable to auto-detect email")
+            || lower.contains("empty ident name")
+        {
+            let mut err = OpsError::new(
+                "IDENTITY_MISSING",
+                "Git 尚未配置提交者身份（user.name / user.email），请先在终端执行：\n  git config --global user.name \"你的名字\"\n  git config --global user.email \"you@example.com\"",
+            );
+            err.stderr = Some(stderr);
+            return Err(err);
+        }
+        let classified = classify_failure("提交", &out);
+        if classified.code == "INDEX_LOCKED" {
+            return Err(classified);
+        }
+        let mut err = OpsError::new(
+            "COMMIT_FAILED",
+            if stderr.is_empty() {
+                format!("提交失败（退出码 {}），可能被仓库 hook 拒绝。", out.code)
+            } else {
+                format!("提交失败（可能被仓库 hook 拒绝）：\n{stderr}")
+            },
+        );
+        err.stderr = Some(stderr);
+        return Err(err);
+    }
+
+    // 5) 读取新提交并做外部并发竞态校验（父提交 / 当前分支须与提交前快照一致才登记撤销）
+    let (new_head_ref, new_head_oid) = head_snapshot(canonical_path);
+    let new_oid = new_head_oid
+        .clone()
+        .ok_or_else(|| OpsError::git("提交命令已返回，但无法读取新的 HEAD 提交。"))?;
+    let parent_ok = first_parent_matches(canonical_path, &new_oid, prev_head_oid.as_deref());
+    let ref_ok = new_head_ref == prev_head_ref;
+
+    let subject_out = run_git_strs(canonical_path, &["log", "-1", "--format=%s", &new_oid], SHORT_TIMEOUT, 64 * 1024).ok();
+    let subject = subject_out
+        .filter(|o| o.code == 0)
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| message.trim().lines().next().unwrap_or("").trim().to_string());
+    let (files, insertions, deletions) = commit_stats(canonical_path, &new_oid);
+
+    let mut note = None;
+    if parent_ok && ref_ok {
+        let short_subject: String = subject.chars().take(40).collect();
+        let target_ref = prev_head_ref
+            .clone()
+            .unwrap_or_else(|| "HEAD".to_string());
+        let expected_ref = prev_head_ref.clone();
+        push_undo_entry(
+            st,
+            canonical_path,
+            UndoEntry {
+                id: 0,
+                label: format!("提交 {:?}", short_subject),
+                kind: "commit".to_string(),
+                prev_head_ref: prev_head_ref.clone(),
+                prev_head_oid: prev_head_oid.clone(),
+                expected_head_ref: expected_ref,
+                expected_head_oid: Some(new_oid.clone()),
+                changes: vec![RefSnapshot {
+                    ref_full_name: target_ref,
+                    old_oid: prev_head_oid.clone(),
+                    new_oid: Some(new_oid.clone()),
+                }],
+                created_at: 0,
+            },
+        );
+    } else {
+        note = Some(
+            "提交已完成，但提交期间有外部进程修改了 HEAD/分支（父提交或当前分支与提交前快照不一致），已跳过撤销记录以避免回退误伤外部提交。"
+                .to_string(),
+        );
+    }
+
+    let info = st.reload_info(canonical_path).map_err(OpsError::git)?;
+    Ok(CommitDone {
+        info,
+        oid: new_oid,
+        subject,
+        files,
+        insertions,
+        deletions,
+        note,
+    })
+}
+
+#[tauri::command]
+pub async fn stage_paths(path: String, paths: Vec<String>, state: State<'_, AppState>) -> Result<UpdateResult, OpsError> {
+    let st = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || with_open_session(&st, &path, |st, c| stage_paths_inner(st, c, &paths)))
+        .await
+        .map_err(|e| OpsError::git(format!("后台任务失败: {e}")))?
+}
+
+#[tauri::command]
+pub async fn unstage_paths(path: String, paths: Vec<String>, state: State<'_, AppState>) -> Result<UpdateResult, OpsError> {
+    let st = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || with_open_session(&st, &path, |st, c| unstage_paths_inner(st, c, &paths)))
+        .await
+        .map_err(|e| OpsError::git(format!("后台任务失败: {e}")))?
+}
+
+#[tauri::command]
+pub async fn stage_all(path: String, state: State<'_, AppState>) -> Result<UpdateResult, OpsError> {
+    let st = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || with_open_session(&st, &path, stage_all_inner))
+        .await
+        .map_err(|e| OpsError::git(format!("后台任务失败: {e}")))?
+}
+
+#[tauri::command]
+pub async fn unstage_all(path: String, state: State<'_, AppState>) -> Result<UpdateResult, OpsError> {
+    let st = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || with_open_session(&st, &path, unstage_all_inner))
+        .await
+        .map_err(|e| OpsError::git(format!("后台任务失败: {e}")))?
+}
+
+#[tauri::command]
+pub async fn commit_worktree(path: String, message: String, state: State<'_, AppState>) -> Result<CommitDone, OpsError> {
+    let st = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        with_open_session(&st, &path, |st, c| commit_worktree_inner(st, c, &message))
+    })
+    .await
+    .map_err(|e| OpsError::git(format!("后台任务失败: {e}")))?
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -1286,5 +1764,488 @@ pub(crate) mod tests {
         let err = classify_failure("切换分支", &out);
         assert_eq!(err.code, "WORKTREE_DIRTY_CONFLICT");
         assert_eq!(err.files, vec!["a.txt".to_string(), "dir/b name.txt".to_string()]);
+    }
+
+    // ---------- M5：暂存 / 提交 / 撤销（R2–R16） ----------
+
+    fn make_empty_repo(tag: &str) -> TempRepo {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("co-m5-{tag}-{}-{nanos}", std::process::id()));
+        fs::create_dir_all(&path).unwrap();
+        git_ok(&path, &["init", "-q", "-b", "main"]);
+        git_ok(&path, &["config", "user.email", "t@t"]);
+        git_ok(&path, &["config", "user.name", "t"]);
+        git_ok(&path, &["config", "core.autocrlf", "false"]);
+        git_ok(&path, &["config", "commit.gpgsign", "false"]);
+        TempRepo { path }
+    }
+
+    fn staged_names(dir: &PathBuf) -> Vec<String> {
+        let out = git_ok(dir, &["-c", "core.quotepath=false", "diff", "--cached", "--name-only"]);
+        out.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect()
+    }
+
+    fn undo_len(st: &AppState, p: &str) -> usize {
+        st.undo_stacks.lock().unwrap().get(p).map(|s| s.len()).unwrap_or(0)
+    }
+
+    #[test]
+    fn r2_stage_paths_literal_handles_special_names() {
+        let tr = make_temp_repo("r2");
+        let p = tr.path.to_string_lossy().to_string();
+        let st = AppState::default();
+
+        // 校验层：放行 `*`、`:(top)` 等魔法前缀/通配符字样（靠 --literal-pathspecs 字面处理）
+        for ok in ["*", ":(top)x", "-dash.txt", "dir/sub file.txt", "a[1].txt", "中文 文件.txt"] {
+            assert!(validate_worktree_path(ok).is_ok(), "应放行合法相对路径: {ok}");
+        }
+
+        // Windows 文件名不允许 `*` / `:`，用 Windows 合法的特殊名验证字面匹配不误伤同目录其他文件
+        let names = ["a b.txt", "中文 文件.txt", "a[1].txt", "a1.txt", "-dash.txt", "deps (1).txt"];
+        for n in names {
+            fs::write(tr.path.join(n), format!("content of {n}\n")).unwrap();
+        }
+        // 单独暂存 a[1].txt：不得被当成通配符把 a1.txt 一起吞掉
+        stage_paths_inner(&st, &p, &["a[1].txt".to_string()]).unwrap();
+        assert_eq!(staged_names(&tr.path), vec!["a[1].txt".to_string()], "字符类文件名必须按字面匹配");
+
+        for n in ["a b.txt", "中文 文件.txt", "a1.txt", "-dash.txt", "deps (1).txt"] {
+            let res = stage_paths_inner(&st, &p, &[n.to_string()]).unwrap_or_else(|e| panic!("stage {n} 失败: {e:?}"));
+            assert!(res.changes.entries.iter().any(|e| e.path == n), "返回的最新列表应包含 {n}");
+        }
+        let mut staged = staged_names(&tr.path);
+        staged.sort();
+        let mut expected: Vec<String> = names.iter().map(|s| s.to_string()).collect();
+        expected.sort();
+        assert_eq!(staged, expected, "全部特殊文件名应精确暂存");
+        assert!(!staged.iter().any(|s| s == "shared.txt"), "未改动的 tracked 文件不应被误暂存");
+    }
+
+    #[test]
+    fn r3_unstage_paths_restores_index() {
+        let tr = make_temp_repo("r3");
+        let p = tr.path.to_string_lossy().to_string();
+        let st = AppState::default();
+        fs::write(tr.path.join("shared.txt"), "staged-edit\nkeep\n").unwrap();
+        let content_before = fs::read(tr.path.join("shared.txt")).unwrap();
+        stage_paths_inner(&st, &p, &["shared.txt".to_string()]).unwrap();
+        assert_eq!(staged_names(&tr.path), vec!["shared.txt".to_string()]);
+
+        let mtime_before = fs::metadata(tr.path.join("shared.txt")).unwrap().modified().unwrap();
+        unstage_paths_inner(&st, &p, &["shared.txt".to_string()]).unwrap();
+        assert!(staged_names(&tr.path).is_empty(), "取消暂存后 index 恢复原状");
+        assert_eq!(fs::read(tr.path.join("shared.txt")).unwrap(), content_before, "工作区文件内容不变");
+        let mtime_after = fs::metadata(tr.path.join("shared.txt")).unwrap().modified().unwrap();
+        assert_eq!(mtime_before, mtime_after, "取消暂存不得重写工作区文件");
+        // 改动仍在工作区（未暂存），可再次暂存
+        let st_out = String::from_utf8_lossy(&run_raw_git(&tr.path, &["status", "--porcelain=v1"]).stdout).to_string();
+        assert!(st_out.contains(" M shared.txt"), "改动应回到未暂存状态: {st_out:?}");
+    }
+
+    #[test]
+    fn r4_stage_all_and_unstage_all_respect_gitignore() {
+        let tr = make_temp_repo("r4");
+        let p = tr.path.to_string_lossy().to_string();
+        let st = AppState::default();
+        fs::write(tr.path.join(".gitignore"), "ignored.log\n").unwrap();
+        fs::write(tr.path.join("ignored.log"), "secret\n").unwrap();
+        fs::write(tr.path.join("fresh.txt"), "new file\n").unwrap();
+        fs::remove_file(tr.path.join("shared.txt")).unwrap(); // 删除也算改动
+
+        let res = stage_all_inner(&st, &p).unwrap();
+        assert!(!res.changes.head_unborn);
+        let staged = staged_names(&tr.path);
+        for n in [".gitignore", "fresh.txt", "shared.txt"] {
+            assert!(staged.iter().any(|s| s == n), "stage_all 后应包含 {n}: {staged:?}");
+        }
+        assert!(!staged.iter().any(|s| s == "ignored.log"), "不得吞入 .gitignore 忽略项: {staged:?}");
+        let tracked = git_ok(&tr.path, &["ls-files"]);
+        assert!(!tracked.lines().any(|l| l == "ignored.log"), "忽略项不得进入 index");
+        // 返回列表里 ignored.log 不出现（被忽略项 status 不显示）
+        assert!(res.changes.entries.iter().all(|e| e.path != "ignored.log"));
+
+        unstage_all_inner(&st, &p).unwrap();
+        assert!(staged_names(&tr.path).is_empty(), "unstage_all 后暂存区清空");
+        assert!(!tr.path.join("shared.txt").exists(), "取消暂存不还原工作区删除");
+        assert!(tr.path.join("fresh.txt").exists(), "未跟踪新文件仍在工作区");
+        let por = String::from_utf8_lossy(&run_raw_git(&tr.path, &["status", "--porcelain=v1"]).stdout).to_string();
+        assert!(por.contains("?? fresh.txt") && por.contains(" D shared.txt"), "改动回到未暂存: {por:?}");
+        assert!(!por.contains("ignored.log"), "忽略项不出现");
+    }
+
+    #[test]
+    fn r5_unstage_on_unborn_head_uses_rm_cached() {
+        let tr = make_empty_repo("r5");
+        let p = tr.path.to_string_lossy().to_string();
+        let st = AppState::default();
+        fs::write(tr.path.join("first.txt"), "hello\n").unwrap();
+
+        // 空 index 时 unstage_all 容忍 git rm 的 "did not match any files"
+        let empty_all = unstage_all_inner(&st, &p).unwrap();
+        assert!(empty_all.changes.head_unborn);
+        assert!(empty_all.changes.entries.iter().all(|e| e.path != "first.txt" || e.index_status == "?"));
+
+        let res = stage_paths_inner(&st, &p, &["first.txt".to_string()]).unwrap();
+        assert!(res.changes.head_unborn);
+        let e = res.changes.entries.iter().find(|e| e.path == "first.txt").unwrap();
+        assert_eq!(e.index_status, "A");
+        assert_eq!(git_ok(&tr.path, &["ls-files"]), "first.txt");
+
+        let un = unstage_paths_inner(&st, &p, &["first.txt".to_string()]).unwrap();
+        assert!(un.changes.head_unborn);
+        assert!(git_ok(&tr.path, &["ls-files"]).is_empty(), "index 应被清空");
+        assert!(tr.path.join("first.txt").exists(), "工作区文件必须保留");
+        assert!(staged_names(&tr.path).is_empty());
+
+        // unborn 下 stage_all / unstage_all 成对可用
+        stage_all_inner(&st, &p).unwrap();
+        assert_eq!(git_ok(&tr.path, &["ls-files"]), "first.txt");
+        unstage_all_inner(&st, &p).unwrap();
+        assert!(git_ok(&tr.path, &["ls-files"]).is_empty());
+        assert!(tr.path.join("first.txt").exists());
+    }
+
+    #[test]
+    fn r6_stage_rejects_invalid_paths_without_spawning_git() {
+        let st = AppState::default();
+        // 传入不存在的仓库目录：若在校验前尝试启动 git 会因 current_dir 不存在而得到 GIT_ERROR 而非 INVALID_PATH
+        let bogus = std::env::temp_dir().join("co-m5-nonexistent-repo-dir-xyz").to_string_lossy().to_string();
+        let cases: Vec<Vec<String>> = vec![
+            vec![],
+            vec![String::new()],
+            vec!["..\\etc".to_string()],
+            vec!["../etc/passwd".to_string()],
+            vec!["a/../b.txt".to_string()],
+            vec!["C:\\Windows\\win.ini".to_string()],
+            vec!["/etc/passwd".to_string()],
+            vec!["bad\0name".to_string()],
+            vec!["good.txt".to_string(), "../escape.txt".to_string()],
+        ];
+        for bad in &cases {
+            let e = stage_paths_inner(&st, &bogus, bad).unwrap_err();
+            assert_eq!(e.code, "INVALID_PATH", "stage 应拒绝 {bad:?}: {e:?}");
+            let e2 = unstage_paths_inner(&st, &bogus, bad).unwrap_err();
+            assert_eq!(e2.code, "INVALID_PATH", "unstage 应拒绝 {bad:?}: {e2:?}");
+        }
+    }
+
+    #[test]
+    fn r7_commit_requires_nonempty_message() {
+        let tr = make_temp_repo("r7");
+        let p = tr.path.to_string_lossy().to_string();
+        let st = AppState::default();
+        fs::write(tr.path.join("shared.txt"), "changed\nkeep\n").unwrap();
+        stage_paths_inner(&st, &p, &["shared.txt".to_string()]).unwrap();
+        let head_before = git_ok(&tr.path, &["rev-parse", "HEAD"]);
+
+        let e_empty = commit_worktree_inner(&st, &p, "").unwrap_err();
+        assert_eq!(e_empty.code, "EMPTY_MESSAGE");
+        let e_ws = commit_worktree_inner(&st, &p, "   \n\t\r\n ").unwrap_err();
+        assert_eq!(e_ws.code, "EMPTY_MESSAGE");
+        assert!(e_ws.message.contains("请输入提交信息"), "文案要点: {}", e_ws.message);
+
+        let long = "字".repeat(4001);
+        let e_long = commit_worktree_inner(&st, &p, &long).unwrap_err();
+        assert_eq!(e_long.code, "MESSAGE_TOO_LONG");
+        let e_nul = commit_worktree_inner(&st, &p, "ok\0bad").unwrap_err();
+        assert_eq!(e_nul.code, "MESSAGE_TOO_LONG");
+
+        assert_eq!(git_ok(&tr.path, &["rev-parse", "HEAD"]), head_before, "HEAD 不得变化");
+        assert_eq!(undo_len(&st, &p), 0, "拒绝时不得压入撤销条目");
+        assert_eq!(staged_names(&tr.path), vec!["shared.txt".to_string()], "暂存状态原样保留");
+    }
+
+    #[test]
+    fn r8_commit_nothing_staged_is_rejected() {
+        let tr = make_temp_repo("r8");
+        let p = tr.path.to_string_lossy().to_string();
+        let st = AppState::default();
+        let head_before = git_ok(&tr.path, &["rev-parse", "HEAD"]);
+        let e = commit_worktree_inner(&st, &p, "nothing here").unwrap_err();
+        assert_eq!(e.code, "NOTHING_STAGED", "{e:?}");
+        assert_eq!(git_ok(&tr.path, &["rev-parse", "HEAD"]), head_before);
+        assert_eq!(undo_len(&st, &p), 0);
+        assert_eq!(git_ok(&tr.path, &["rev-list", "--count", "HEAD"]), "1", "不得产生提交对象或分支推进");
+    }
+
+    #[test]
+    fn r9_commit_refused_in_merge_state() {
+        let tr = make_temp_repo("r9");
+        let p = tr.path.to_string_lossy().to_string();
+        let st = AppState::default();
+        fs::write(tr.path.join("shared.txt"), "conflict-side\nkeep\n").unwrap();
+        stage_paths_inner(&st, &p, &["shared.txt".to_string()]).unwrap();
+        let head_before = git_ok(&tr.path, &["rev-parse", "HEAD"]);
+        let git_dir = tr.path.join(".git");
+
+        fs::write(git_dir.join("MERGE_HEAD"), "0000000000000000000000000000000000000000\n").unwrap();
+        let e = commit_worktree_inner(&st, &p, "half merge").unwrap_err();
+        assert_eq!(e.code, "REPO_IN_MERGE_STATE", "{e:?}");
+        assert!(e.message.contains("合并/变基/拣选中间态"));
+        fs::remove_file(git_dir.join("MERGE_HEAD")).unwrap();
+
+        fs::create_dir_all(git_dir.join("rebase-merge")).unwrap();
+        let e2 = commit_worktree_inner(&st, &p, "half rebase").unwrap_err();
+        assert_eq!(e2.code, "REPO_IN_MERGE_STATE");
+        fs::remove_dir_all(git_dir.join("rebase-merge")).unwrap();
+
+        fs::create_dir_all(git_dir.join("rebase-apply")).unwrap();
+        let e3 = commit_worktree_inner(&st, &p, "half rebase apply").unwrap_err();
+        assert_eq!(e3.code, "REPO_IN_MERGE_STATE");
+        fs::remove_dir_all(git_dir.join("rebase-apply")).unwrap();
+
+        fs::write(git_dir.join("CHERRY_PICK_HEAD"), "0000000000000000000000000000000000000000\n").unwrap();
+        let e4 = commit_worktree_inner(&st, &p, "half cherry-pick").unwrap_err();
+        assert_eq!(e4.code, "REPO_IN_MERGE_STATE");
+        fs::remove_file(git_dir.join("CHERRY_PICK_HEAD")).unwrap();
+
+        assert_eq!(git_ok(&tr.path, &["rev-parse", "HEAD"]), head_before, "中间态阻断后 HEAD 不变");
+        assert_eq!(undo_len(&st, &p), 0);
+        // 中间态解除后可正常提交
+        let done = commit_worktree_inner(&st, &p, "merge resolved").unwrap();
+        assert_ne!(done.oid, head_before);
+    }
+
+    #[test]
+    fn r10_commit_creates_commit_with_multiline_message() {
+        let tr = make_temp_repo("r10");
+        let p = tr.path.to_string_lossy().to_string();
+        let st = AppState::default();
+        fs::write(tr.path.join("shared.txt"), "one\ntwo\nthree\n").unwrap();
+        stage_paths_inner(&st, &p, &["shared.txt".to_string()]).unwrap();
+        let old_head = git_ok(&tr.path, &["rev-parse", "HEAD"]);
+
+        let msg = "feat: 多行提交标题\n\n第一行说明\nsecond body line\n";
+        let done = commit_worktree_inner(&st, &p, msg).unwrap();
+        let new_head = git_ok(&tr.path, &["rev-parse", "HEAD"]);
+        assert_eq!(done.oid, new_head);
+        assert_ne!(new_head, old_head);
+        assert_eq!(git_ok(&tr.path, &["rev-parse", "HEAD^1"]), old_head, "HEAD^1 必须是提交前快照");
+        assert_eq!(done.subject, "feat: 多行提交标题");
+        assert_eq!(done.note, None);
+
+        // 多行信息逐字保留（git log %B 末尾有一个换行，trim 后应与输入一致）
+        let stored = git_ok(&tr.path, &["log", "-1", "--format=%B"]);
+        assert_eq!(stored.trim_end(), msg.trim_end(), "多行提交信息必须原样落库");
+        assert!(stored.contains("\n\n第一行说明\nsecond body line"), "正文换行保留: {stored:?}");
+
+        // 统计字段与 --numstat 一致
+        let ns = git_ok(&tr.path, &["-c", "core.quotepath=false", "diff", "--numstat", &old_head, &new_head]);
+        let parts: Vec<&str> = ns.split_whitespace().collect();
+        let exp_add: usize = parts[0].parse().unwrap();
+        let exp_del: usize = parts[1].parse().unwrap();
+        assert_eq!((done.files, done.insertions, done.deletions), (1, exp_add, exp_del), "统计应对齐 numstat: {ns}");
+
+        // 撤销条目：kind=commit、标签含截断 subject、分支 ref 移动快照
+        let stack = st.undo_stacks.lock().unwrap();
+        let entries: Vec<UndoEntry> = stack.get(&p).unwrap().iter().cloned().collect();
+        drop(stack);
+        assert_eq!(entries.len(), 1);
+        let e = &entries[0];
+        assert_eq!(e.kind, "commit");
+        assert_eq!(e.label, "提交 \"feat: 多行提交标题\"");
+        assert!(e.id >= 1);
+        assert_eq!(e.prev_head_ref.as_deref(), Some("refs/heads/main"));
+        assert_eq!(e.prev_head_oid.as_deref(), Some(old_head.as_str()));
+        assert_eq!(e.expected_head_ref.as_deref(), Some("refs/heads/main"));
+        assert_eq!(e.expected_head_oid.as_deref(), Some(new_head.as_str()));
+        assert_eq!(e.changes.len(), 1);
+        assert_eq!(e.changes[0].ref_full_name, "refs/heads/main");
+        assert_eq!(e.changes[0].old_oid.as_deref(), Some(old_head.as_str()));
+        assert_eq!(e.changes[0].new_oid.as_deref(), Some(new_head.as_str()));
+
+        // 第二次提交：id 递增且标签截断到 40 字符
+        fs::write(tr.path.join("shared.txt"), "second change\n").unwrap();
+        stage_paths_inner(&st, &p, &["shared.txt".to_string()]).unwrap();
+        let long_subject = format!("second {}", "很长的标题".repeat(20));
+        let done2 = commit_worktree_inner(&st, &p, &long_subject).unwrap();
+        assert_ne!(done2.oid, new_head);
+        let stack = st.undo_stacks.lock().unwrap();
+        let entries2: Vec<UndoEntry> = stack.get(&p).unwrap().iter().cloned().collect();
+        drop(stack);
+        assert_eq!(entries2.len(), 2);
+        assert!(entries2[1].id > entries2[0].id, "撤销条目 id 必须递增");
+        let expected_subject: String = long_subject.chars().take(40).collect();
+        assert_eq!(entries2[1].label, format!("提交 {:?}", expected_subject));
+    }
+
+    #[test]
+    fn r11_commit_hook_failure_preserves_state() {
+        let tr = make_temp_repo("r11");
+        let p = tr.path.to_string_lossy().to_string();
+        let st = AppState::default();
+        let hook = tr.path.join(".git").join("hooks").join("pre-commit");
+        fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        fs::write(&hook, "#!/bin/sh\necho hook-rejects-commit >&2\nexit 1\n").unwrap();
+
+        fs::write(tr.path.join("shared.txt"), "hook blocked\n").unwrap();
+        stage_paths_inner(&st, &p, &["shared.txt".to_string()]).unwrap();
+        let head_before = git_ok(&tr.path, &["rev-parse", "HEAD"]);
+
+        let e = commit_worktree_inner(&st, &p, "should fail").unwrap_err();
+        assert_eq!(e.code, "COMMIT_FAILED", "{e:?}");
+        let stderr = e.stderr.as_deref().unwrap_or("");
+        assert!(stderr.contains("hook-rejects-commit"), "必须透传 hook 输出: {stderr}");
+        assert!(e.message.contains("hook-rejects-commit"), "message 也应含 hook 文本: {}", e.message);
+        assert_eq!(git_ok(&tr.path, &["rev-parse", "HEAD"]), head_before, "hook 失败 HEAD 不得移动");
+        assert_eq!(staged_names(&tr.path), vec!["shared.txt".to_string()], "暂存内容仍在");
+        assert_eq!(undo_len(&st, &p), 0, "失败不得压入撤销条目");
+        assert!(!git_ok(&tr.path, &["status", "--porcelain=v1"]).lines().any(|l| l.starts_with("UU")), "不得留下冲突标记");
+    }
+
+    #[test]
+    fn r12_commit_undo_moves_branch_back_keeping_index_staged() {
+        let tr = make_temp_repo("r12");
+        let p = tr.path.to_string_lossy().to_string();
+        let st = AppState::default();
+        fs::write(tr.path.join("shared.txt"), "undo me\nkeep\n").unwrap();
+        let content_before = fs::read(tr.path.join("shared.txt")).unwrap();
+        let mtime_before = fs::metadata(tr.path.join("shared.txt")).unwrap().modified().unwrap();
+        stage_paths_inner(&st, &p, &["shared.txt".to_string()]).unwrap();
+        let old_head = git_ok(&tr.path, &["rev-parse", "HEAD"]);
+        let done = commit_worktree_inner(&st, &p, "commit to undo").unwrap();
+        let new_head = done.oid.clone();
+        assert_eq!(git_ok(&tr.path, &["rev-parse", "HEAD"]), new_head);
+
+        let info = undo_last_inner(&st, &p).unwrap();
+        assert_eq!(git_ok(&tr.path, &["rev-parse", "refs/heads/main"]), old_head, "分支应指回旧提交");
+        assert_eq!(git_ok(&tr.path, &["rev-parse", "HEAD"]), old_head, "HEAD 仍可解析且等于旧提交");
+        assert_eq!(info.head_sha.as_deref(), Some(old_head.as_str()));
+        assert_eq!(staged_names(&tr.path), vec!["shared.txt".to_string()], "改动应原地回到已暂存");
+        assert_eq!(fs::read(tr.path.join("shared.txt")).unwrap(), content_before, "工作区文件字节不变");
+        let mtime_after = fs::metadata(tr.path.join("shared.txt")).unwrap().modified().unwrap();
+        assert_eq!(mtime_before, mtime_after, "撤销提交不得触碰工作区文件");
+        // 提交对象仍可从 reflog 找回
+        assert_eq!(git_ok(&tr.path, &["rev-parse", "main@{1}"]), new_head, "被撤销的提交仍可从 reflog 取到");
+        assert_eq!(undo_len(&st, &p), 0, "撤销条目已出栈");
+
+        // 撤销后可以继续提交（暂存区保持提交后的树）
+        let again = commit_worktree_inner(&st, &p, "re-commit after undo").unwrap();
+        assert_ne!(again.oid, old_head);
+    }
+
+    #[test]
+    fn r13_commit_undo_blocked_after_external_commit() {
+        let tr = make_temp_repo("r13");
+        let p = tr.path.to_string_lossy().to_string();
+        let st = AppState::default();
+
+        // 更早的撤销条目：新建未切换的分支
+        create_branch_inner(&st, &p, "earlier-branch", None, false).unwrap();
+        fs::write(tr.path.join("shared.txt"), "committed by tool\n").unwrap();
+        stage_paths_inner(&st, &p, &["shared.txt".to_string()]).unwrap();
+        let done = commit_worktree_inner(&st, &p, "tool commit").unwrap();
+        assert_eq!(undo_len(&st, &p), 2);
+
+        // 外部终端又提交一次
+        fs::write(tr.path.join("external.txt"), "external work\n").unwrap();
+        git_ok(&tr.path, &["add", "external.txt"]);
+        git_ok(&tr.path, &["commit", "-qm", "external commit"]);
+        let ext_sha = git_ok(&tr.path, &["rev-parse", "HEAD"]);
+        assert_ne!(ext_sha, done.oid);
+
+        let err = undo_last_inner(&st, &p).unwrap_err();
+        assert_eq!(err.code, "CAS_CONFLICT", "{err:?}");
+        assert_eq!(git_ok(&tr.path, &["rev-parse", "refs/heads/main"]), ext_sha, "外部提交必须保留");
+        assert_eq!(git_ok(&tr.path, &["rev-parse", "HEAD"]), ext_sha, "分支停在外提交不动");
+        assert_eq!(undo_len(&st, &p), 1, "过期 commit 条目应被移出栈，更早条目保留");
+
+        // 更早条目仍可正常撤销
+        undo_last_inner(&st, &p).unwrap();
+        assert!(
+            run_raw_git(&tr.path, &["show-ref", "--verify", "--quiet", "refs/heads/earlier-branch"]).status.code() == Some(1),
+            "earlier-branch 应被撤销删除"
+        );
+        assert_eq!(git_ok(&tr.path, &["rev-parse", "HEAD"]), ext_sha, "撤销更早条目不影响外部提交");
+        assert_eq!(undo_len(&st, &p), 0);
+    }
+
+    #[test]
+    fn r14_commit_undo_on_unborn_root_deletes_branch() {
+        let tr = make_empty_repo("r14");
+        let p = tr.path.to_string_lossy().to_string();
+        let st = AppState::default();
+        fs::write(tr.path.join("first.txt"), "root content\n").unwrap();
+        let staged = stage_paths_inner(&st, &p, &["first.txt".to_string()]).unwrap();
+        assert!(staged.changes.head_unborn);
+
+        let done = commit_worktree_inner(&st, &p, "root commit").unwrap();
+        assert_eq!(done.files, 1);
+        assert_eq!(done.insertions, 1);
+        assert_eq!(git_ok(&tr.path, &["rev-parse", "refs/heads/main"]), done.oid);
+        // 根提交撤销快照：old_oid 为 None
+        {
+            let stack = st.undo_stacks.lock().unwrap();
+            let top = stack.get(&p).unwrap().back().cloned().unwrap();
+            assert_eq!(top.changes[0].old_oid, None);
+            assert_eq!(top.changes[0].new_oid.as_deref(), Some(done.oid.as_str()));
+        }
+
+        undo_last_inner(&st, &p).unwrap();
+        assert!(
+            run_raw_git(&tr.path, &["show-ref", "--verify", "--quiet", "refs/heads/main"]).status.code() == Some(1),
+            "根提交撤销后分支引用应消失"
+        );
+        assert!(
+            run_raw_git(&tr.path, &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]).status.code() != Some(0),
+            "HEAD 回到 unborn（无法解析出提交）"
+        );
+        assert_eq!(git_ok(&tr.path, &["ls-files"]), "first.txt", "index 保留暂存");
+        assert_eq!(staged_names(&tr.path), vec!["first.txt".to_string()], "diff --cached 仍列出该文件");
+        assert_eq!(fs::read_to_string(tr.path.join("first.txt")).unwrap(), "root content\n", "工作区文件仍在");
+    }
+
+    #[test]
+    fn r15_commit_undo_in_detached_head_uses_no_deref() {
+        let tr = make_temp_repo("r15");
+        let p = tr.path.to_string_lossy().to_string();
+        let st = AppState::default();
+        let main_before = git_ok(&tr.path, &["rev-parse", "refs/heads/main"]);
+        git_ok(&tr.path, &["switch", "--detach", "main"]);
+        let old_head = git_ok(&tr.path, &["rev-parse", "HEAD"]);
+        assert_eq!(old_head, main_before);
+
+        fs::write(tr.path.join("shared.txt"), "detached edit\n").unwrap();
+        stage_paths_inner(&st, &p, &["shared.txt".to_string()]).unwrap();
+        let done = commit_worktree_inner(&st, &p, "detached commit").unwrap();
+        assert_ne!(done.oid, old_head);
+        assert_eq!(git_ok(&tr.path, &["rev-parse", "HEAD"]), done.oid);
+        assert!(run_raw_git(&tr.path, &["symbolic-ref", "-q", "HEAD"]).status.code() != Some(0), "提交后仍为游离 HEAD");
+        {
+            let stack = st.undo_stacks.lock().unwrap();
+            let top = stack.get(&p).unwrap().back().cloned().unwrap();
+            assert_eq!(top.changes[0].ref_full_name, "HEAD", "游离场景快照 ref 为 HEAD");
+            assert_eq!(top.expected_head_ref, None, "detached 的 expected_head_ref 为 None");
+            assert_eq!(top.prev_head_oid.as_deref(), Some(old_head.as_str()));
+        }
+
+        undo_last_inner(&st, &p).unwrap();
+        assert_eq!(git_ok(&tr.path, &["rev-parse", "HEAD"]), old_head, "HEAD 应回到旧 OID");
+        assert!(run_raw_git(&tr.path, &["symbolic-ref", "-q", "HEAD"]).status.code() != Some(0), "撤销后仍是游离 HEAD");
+        assert_eq!(git_ok(&tr.path, &["rev-parse", "refs/heads/main"]), main_before, "任何分支引用均不得被移动");
+        assert_eq!(git_ok(&tr.path, &["rev-parse", "refs/heads/dev"]), git_ok(&tr.path, &["rev-parse", "dev"]));
+        assert_eq!(staged_names(&tr.path), vec!["shared.txt".to_string()], "改动回到暂存区");
+        assert_eq!(undo_len(&st, &p), 0);
+    }
+
+    #[test]
+    fn r16_commit_rejected_without_open_session() {
+        let tr = make_temp_repo("r16");
+        let p = tr.path.to_string_lossy().to_string();
+        fs::write(tr.path.join("shared.txt"), "no session\n").unwrap();
+        // 直接用无会话的 AppState（模拟未打开仓库 / 压测模式语义）
+        let st = AppState::default();
+        let head_before = git_ok(&tr.path, &["rev-parse", "HEAD"]);
+
+        let err = with_open_session(&st, &p, |st, c| commit_worktree_inner(st, c, "blocked")).unwrap_err();
+        assert_eq!(err.code, "SESSION_NOT_FOUND", "{err:?}");
+        let err_stage = with_open_session(&st, &p, |st, c| {
+            stage_paths_inner(st, c, &["shared.txt".to_string()])
+        })
+        .unwrap_err();
+        assert_eq!(err_stage.code, "SESSION_NOT_FOUND");
+        assert_eq!(git_ok(&tr.path, &["rev-parse", "HEAD"]), head_before, "无会话不得执行 git commit");
+        assert!(staged_names(&tr.path).is_empty(), "无会话不得执行 git add");
+        assert_eq!(undo_len(&st, &p), 0);
     }
 }

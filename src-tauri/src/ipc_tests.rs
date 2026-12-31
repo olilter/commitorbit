@@ -65,6 +65,7 @@ fn ipc_commands_and_git_watch_event_end_to_end() {
             crate::git_cli::get_commit_diff,
             crate::git_cli::compare_commits,
             crate::git_cli::get_worktree_overview,
+            crate::git_cli::get_worktree_changes,
             crate::git_cli::get_worktree_diff,
             crate::git_cli::get_stash_diff,
             crate::git_cli::preview_merge,
@@ -74,6 +75,11 @@ fn ipc_commands_and_git_watch_event_end_to_end() {
             crate::ops::list_undo_stack,
             crate::ops::undo_last,
             crate::ops::find_conflict_commits,
+            crate::ops::stage_paths,
+            crate::ops::unstage_paths,
+            crate::ops::stage_all,
+            crate::ops::unstage_all,
+            crate::ops::commit_worktree,
             crate::attribution::analyze_divergence,
             crate::attribution::get_file_conflict_sides,
             crate::watcher::stop_repository_watch
@@ -270,6 +276,59 @@ fn ipc_commands_and_git_watch_event_end_to_end() {
     assert!(uarr[0].get("prevHeadRef").is_some(), "UndoEntry camelCase prevHeadRef");
     let undone = invoke("undo_last", json!({ "path": ops_path })).expect("undo_last detach");
     assert_eq!(undone["headBranch"].as_str(), Some("feature/ipc"));
+
+    // M5 IPC：get_worktree_changes / stage_paths / unstage_paths / commit_worktree camelCase 往返
+    fs::write(ops_dir.join("f.txt"), "v2 staged by ipc\n").unwrap();
+    let wc = invoke("get_worktree_changes", json!({ "path": ops_path })).expect("get_worktree_changes");
+    assert_eq!(wc["headUnborn"].as_bool(), Some(false));
+    assert_eq!(wc["truncated"].as_bool(), Some(false));
+    let entries = wc["entries"].as_array().unwrap();
+    let f_entry = entries.iter().find(|e| e["path"] == "f.txt").expect("f.txt entry");
+    assert_eq!(f_entry["indexStatus"].as_str(), Some(" "));
+    assert_eq!(f_entry["worktreeStatus"].as_str(), Some("M"));
+    assert!(f_entry.get("oldPath").is_some(), "oldPath 字段存在（可为 null）");
+
+    let staged = invoke("stage_paths", json!({ "path": ops_path, "paths": ["f.txt"] })).expect("stage_paths");
+    assert_eq!(staged["info"]["path"].as_str(), Some(ops_path.as_str()));
+    let staged_entry = staged["changes"]["entries"].as_array().unwrap().iter().find(|e| e["path"] == "f.txt").unwrap().clone();
+    assert_eq!(staged_entry["indexStatus"].as_str(), Some("M"));
+    let unstaged = invoke("unstage_paths", json!({ "path": ops_path, "paths": ["f.txt"] })).expect("unstage_paths");
+    let unstaged_entry = unstaged["changes"]["entries"].as_array().unwrap().iter().find(|e| e["path"] == "f.txt").unwrap().clone();
+    assert_eq!(unstaged_entry["indexStatus"].as_str(), Some(" "));
+    let staged_all = invoke("stage_all", json!({ "path": ops_path })).expect("stage_all");
+    assert!(staged_all["changes"]["entries"].as_array().unwrap().iter().any(|e| e["path"] == "f.txt" && e["indexStatus"] == "M"));
+
+    let committed = invoke(
+        "commit_worktree",
+        json!({ "path": ops_path, "message": "ipc: commit camelCase roundtrip\n\nbody line" }),
+    )
+    .expect("commit_worktree camelCase");
+    let new_oid = committed["oid"].as_str().expect("oid string");
+    assert_eq!(new_oid.len(), 40);
+    assert_eq!(committed["subject"].as_str(), Some("ipc: commit camelCase roundtrip"));
+    assert_eq!(committed["files"].as_u64(), Some(1));
+    assert_eq!(committed["insertions"].as_u64(), Some(1));
+    assert_eq!(committed["deletions"].as_u64(), Some(1));
+    assert!(committed.get("note").is_none(), "正常提交不序列化 note");
+    assert_eq!(committed["info"]["headSha"].as_str(), Some(new_oid));
+    let ustack2 = invoke("list_undo_stack", json!({ "path": ops_path })).expect("list_undo_stack after commit");
+    assert_eq!(ustack2[0]["kind"].as_str(), Some("commit"), "提交后撤销栈顶为 commit 条目: {ustack2}");
+    assert!(ustack2[0]["label"].as_str().unwrap().starts_with("提交 "));
+    let undone_commit = invoke("undo_last", json!({ "path": ops_path })).expect("undo_last commit");
+    assert!(undone_commit["headSha"].as_str().is_some());
+    assert_ne!(undone_commit["headSha"].as_str(), Some(new_oid), "撤销提交后 HEAD 回到旧提交");
+    // 撤销后改动仍在暂存区
+    let after_undo = invoke("get_worktree_changes", json!({ "path": ops_path })).expect("changes after undo");
+    assert!(after_undo["entries"].as_array().unwrap().iter().any(|e| e["path"] == "f.txt" && e["indexStatus"] == "M"));
+    // 未打开会话路径拒绝提交（SESSION_NOT_FOUND）
+    let commit_unopened_dir = std::env::temp_dir().join(format!("co-ipc-commit-unopened-{}-{nanos}", std::process::id()));
+    fs::create_dir_all(&commit_unopened_dir).unwrap();
+    run_git(&commit_unopened_dir, &["init", "-q", "-b", "main"]);
+    let commit_unopened_path = commit_unopened_dir.to_string_lossy().to_string();
+    let denied_commit = invoke("commit_worktree", json!({ "path": commit_unopened_path, "message": "blocked" }))
+        .expect_err("未打开会话必须拒绝提交");
+    assert_eq!(denied_commit["code"].as_str(), Some("SESSION_NOT_FOUND"));
+    let _ = fs::remove_dir_all(&commit_unopened_dir);
 
     // 收尾：停止监听并清理临时目录
     app.unlisten(listener_id);
