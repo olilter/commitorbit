@@ -37,7 +37,7 @@
 | Rust 单测 | `cargo test --lib` | ✅ 通过 | **48 passed / 0 failed**（M5 新增 19 项：R1–R17 + 截断 `stagedCount` 单测；全量实测约 34s，机器负载敏感） |
 | 静态检查 | `cargo clippy --all-targets -- -D warnings` | ✅ 通过 | 0 警告 |
 | 格式化 | `cargo fmt --check` | ⚠️ 已知存量 | 存量文件存在格式漂移（非功能问题，沿用不整仓格式化策略） |
-| Release 打包 | `npm run exe:release` | ✅ 通过 | 产出 `src-tauri/target/release/commitorbit.exe`（**14,325,760 字节**，**17:18 构建**，内嵌前端 dist；在 R9 修复代码与文档全部定稿后重建，构建时无任何源码/测试/配置比 EXE 更新，满足「EXE 晚于最后一次代码修改」证据链，R9-6） |
+| Release 打包 | `npm run exe:release` | ✅ 通过 | 产出 `src-tauri/target/release/commitorbit.exe`（**14,325,760 字节**，**17:27 构建**，内嵌前端 dist；在第九轮修复提交 `484eaf8` 之后重建，构建时无任何源码/测试/配置比 EXE 更新，满足「EXE 晚于最后一次代码提交」证据链，R9-6） |
 | 独立前端断言 | 真实 `src/stores/graph.ts`（仅 mock `services/git`）+ 真实 `PrecheckList.vue` SSR（R8 历史记录） | ✅ 通过 | 26/26 PASS（store 13 + SSR 13） |
 
 ---
@@ -143,7 +143,7 @@
 | 第六轮 | `507bdc8` | 实机驱动桌面端发现 R6-1（P1：默认横向星轨主链贴顶被裁切，M1 遗留）、R6-2（P3：小屏窗口被任务栏遮挡）、R6-3（P3：`--no-sandbox` 未文档化） | `cbe99e5` 修复取景、resize 锚定与窗口适配，补断言与文档 | [round6.md](reviews/round6.md) |
 | 第七轮 | `cbe99e5` | R6-1~R6-3 在真实 Release EXE 上实证通过；新发现 R7-1（P2：`merge-tree` 超时直接报错、4MiB 用例贴近 90s 临界抖动） | `66a9d10` 超时保守降级 + 确定性单测 + 用例瘦身 | [round7.md](reviews/round7.md) |
 | 第八轮 | `66a9d10` | R7-1a~e 逐项核验全部通过，基线全绿，独立验证 26/26 PASS；**完全签收，0 待修缺陷**；O-1~O-3 无需处理，O-4（`.workbuddy/` 未跟踪）建议处理 | O-4 已通过 `4da1580` 将 `.workbuddy/` 加入 `.gitignore` | [round8.md](reviews/round8.md) |
-| 第九轮 | `0a0230c`（M5） | 2 项 P2：R9-1 detached 提交后外部建分支再撤销会把符号 HEAD 改写为裸 OID 且撤销未生效；R9-2 复选框失败态 DOM 未回滚。4 项 P3：R9-3 重开同仓清草稿、R9-4 4MiB 截断时 `stagedCount` 误判、R9-5 AGENTS 两处旧数字、R9-6 Release EXE 构建早于 `ops.rs` 最终修改 | 全部修复：R9-1 预检/执行前校验 HEAD 仍游离（`HEAD_DRIFTED` 保留栈顶）+ R17；R9-2 `onToggle` 显式回写 + F9/F9b；R9-3 A→A 保留草稿 + F3；R9-4 后端 `stagedCount` 精确统计 + 前端优先取值 + Rust 单测/F10；R9-5 文档数字同步；R9-6 代码定稿后重建 EXE；另修正 O-1 存量表述；待第十轮复核 | 第九轮报告由用户提供（未落盘 `round9.md`） |
+| 第九轮 | `0a0230c`（M5） | 2 项 P2：R9-1 detached 提交后外部建分支再撤销会把符号 HEAD 改写为裸 OID 且撤销未生效；R9-2 复选框失败态 DOM 未回滚。4 项 P3：R9-3 重开同仓清草稿、R9-4 4MiB 截断时 `stagedCount` 误判、R9-5 AGENTS 两处旧数字、R9-6 Release EXE 构建早于 `ops.rs` 最终修改 | 全部修复：R9-1 预检/执行前校验 HEAD 仍游离（`HEAD_DRIFTED` 保留栈顶）+ R17；R9-2 `onToggle` 显式回写 + F9/F9b；R9-3 A→A 保留草稿 + F3；R9-4 后端 `stagedCount` 精确统计 + 前端优先取值 + Rust 单测/F10；R9-5 文档数字同步；R9-6 在修复提交 `484eaf8` 之后重建 EXE（17:27 构建，14,325,760 字节，源码/测试/配置均早于 EXE）；另修正 O-1 存量表述；待第十轮复核 | 第九轮报告由用户提供（未落盘 `round9.md`） |
 
 > 说明：审查过程中关闭的阻断项以 P1/P2 计，第八轮基线实现 **0 个 P1/P2/P3 待修缺陷**；第九轮（M5）发现 2 项 P2 + 4 项 P3，已全部修复并补回归（Rust 48 项、`test:m5` 136 断言），**待第十轮独立复核**。O-1（降级保留 `already_up_to_date`）、O-2（`--allow-unrelated-histories` 重试超时无独立单测）、O-3（生产 90 秒超时取舍）均为经评审确认的有意行为，记录于 `AGENTS.md` 第 15、16 条契约。
 
@@ -188,6 +188,6 @@ npm run exe:release        # 产物：src-tauri/target/release/commitorbit.exe
 | 功能正确性 | ✅ M1–M5 全部实现；M5 按 `docs/PLAN-M5-COMMIT.md` 完成工作区文件级状态、暂存/取消暂存、提交与可撤销提交；前八轮审查问题全部闭环 |
 | 前端展示与交互 | ✅ M1–M4 卡片 / 弧线 / 按钮隐藏 / 兜底提示 / 默认取景 / 窗口适配经真实 SSR 与桌面端实测；**M5 提交工作台经真实 `CommitWorkbench.vue` SSR + 自定义渲染器挂载共 136 项断言验证（含空态/错误/截断/折叠/禁用态/datalist/预览/复选框失败 DOM 回滚与成功保持）** |
 | 性能与稳定性 | ✅ 15 万节点布局 ~206ms；Release 10 万提交打开 ~0.48s（M5 探针 `reload_info` 689ms 含测试环境抖动）；5 万前缀刷新 ~0.3MB 载荷；10 万提交仓提交 IPC 965ms、撤销 248ms |
-| 工程化 | ✅ typecheck / layout / m2 / m4 / m5 / regression / build / clippy / Release 打包全绿（Release EXE 14,325,760 字节，17:18 定稿后重建） |
+| 工程化 | ✅ typecheck / layout / m2 / m4 / m5 / regression / build / clippy / Release 打包全绿（Release EXE 14,325,760 字节，17:27 于修复提交 `484eaf8` 之后重建） |
 | 文档一致性 | ✅ README / AGENTS / 本报告已同步 M5 实测数据（Rust 48 项、test:m5 136 断言、gzip 75.25 kB）；交互截图待补 |
 | 待修缺陷 | 第九轮复审 2 项 P2 + 4 项 P3 已全部修复并补回归；前八轮 0 个未关闭缺陷；**第十轮独立复核待进行**（T11 要求，沿用前九轮只读复审流程） |
