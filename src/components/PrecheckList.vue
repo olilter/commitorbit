@@ -32,13 +32,16 @@
       <div v-if="item.alreadyUpToDate" class="pc-desc">目标分支已包含源分支全部提交，无需合并。</div>
       <div v-else-if="item.clean" class="pc-desc clean">三方合并在内存演练通过，无冲突；图上以绿实线弧标出（未修改任何文件）。</div>
       <div v-else class="pc-desc bad">
-        <template v-if="item.truncated">
+        <template v-if="item.note">
+          <span class="pc-timeout-note">{{ item.note }}</span>
+        </template>
+        <template v-else-if="item.truncated">
           冲突文件非常多，预检输出超过 4MB 已截断：当前已解析出约 <b>{{ item.conflictCount }}</b> 个（仅列出前 {{ item.conflictFiles.length }} 个）。<b>系统已按「非干净合并」保守处理，绝不会误判为可干净合并。</b>
         </template>
         <template v-else>
           把源分支合入目标分支预计产生 <b>{{ item.conflictCount }}</b> 个冲突文件。悬停图上红色弧线徽章也可快速查看。
         </template>
-        <div v-if="item.truncated" class="pc-trunc-warn">提示：因列表未完整展开，下方「冲突来源高亮」只覆盖已列出的冲突文件；建议用真实 git 合并或缩小分支差异范围复核。</div>
+        <div v-if="item.truncated && !item.note" class="pc-trunc-warn">提示：因列表未完整展开，下方「冲突来源高亮」只覆盖已列出的冲突文件；建议用真实 git 合并或缩小分支差异范围复核。</div>
         <details v-if="item.conflictFiles.length" class="pc-files-details">
           <summary>展开冲突文件列表（前 {{ item.conflictFiles.length }} 个）</summary>
           <div class="pc-files mono">
@@ -59,8 +62,8 @@
         </details>
       </div>
 
-      <!-- M3-C 冲突前路径高亮 -->
-      <div v-if="!item.clean && !item.alreadyUpToDate" class="pc-hl-actions">
+      <!-- M3-C 冲突前路径高亮（超时降级/截断且无已列冲突文件时没有可定位的文件，隐藏按钮） -->
+      <div v-if="!item.clean && !item.alreadyUpToDate && item.conflictFiles.length" class="pc-hl-actions">
         <button
           class="pc-btn hl-btn"
           :class="{ active: store.highlightMeta?.key === item.key }"
@@ -120,6 +123,7 @@ function pillClass(item: PrecheckItem) {
 function statusText(item: PrecheckItem) {
   if (item.alreadyUpToDate) return '已包含'
   if (item.clean) return '可干净合并'
+  if (item.note) return '预检超时（保守）'
   if (item.truncated) return '大量冲突（已截断）'
   return `冲突 ${item.conflictCount}`
 }
@@ -154,6 +158,7 @@ function endpointsLoaded(item: PrecheckItem): boolean {
 .pc-desc { font-size: 11.5px; line-height: 1.55; color: #cbd5e1; margin-top: 6px; }
 .pc-desc.clean { color: #6ee7b7; }
 .pc-desc.bad { color: #fca5a5; }
+.pc-timeout-note { color: #fbbf24; }
 .pc-trunc-warn { margin-top: 6px; font-size: 11px; color: #fbbf24; line-height: 1.5; }
 .pc-files-details { margin-top: 6px; }
 .pc-files-details summary { cursor: pointer; color: #f87171; font-size: 11px; outline: none; }

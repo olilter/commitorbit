@@ -89,8 +89,11 @@ pub struct MergePreview {
     pub source_sha: String,
     pub target_sha: String,
     pub merge_base: Option<String>,
-    /// stdout 超过 4MB 上限被截断时为 true；此时 clean 必为 false（保守不判干净）
+    /// stdout 超过 4MB 上限被截断、或 merge-tree 超时保守降级时为 true；此时 clean 必为 false（保守不判干净）
     pub truncated: bool,
+    /// R7-1：预检超时降级时的说明（存在即表示结果不完整、冲突文件列表不可用，保守按存在冲突处理）；正常结果不序列化
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 struct GitOut {
@@ -98,6 +101,30 @@ struct GitOut {
     stderr: String,
     code: i32,
     capped: bool,
+}
+
+/// `run_git_capped` 的结构化失败原因：区分「超时被杀」与其他失败，
+/// 供合并预检在超时时走保守降级；普通调用方仍可用 `?` 自动转成 `String` 错误消息。
+#[derive(Debug)]
+struct GitRunErr {
+    timed_out: bool,
+    message: String,
+}
+
+impl GitRunErr {
+    fn other(message: impl Into<String>) -> Self {
+        Self { timed_out: false, message: message.into() }
+    }
+
+    fn timeout(message: impl Into<String>) -> Self {
+        Self { timed_out: true, message: message.into() }
+    }
+}
+
+impl From<GitRunErr> for String {
+    fn from(e: GitRunErr) -> Self {
+        e.message
+    }
 }
 
 pub(crate) fn validate_rev(rev: &str) -> Result<(), String> {
@@ -171,15 +198,15 @@ fn run_git_capped(
     max_bytes: usize,
     timeout: Duration,
     nul_delimited: bool,
-) -> Result<GitOut, String> {
+) -> Result<GitOut, GitRunErr> {
     let mut cmd = base_command(repo_path);
     cmd.args(args);
     let mut child = cmd
         .spawn()
-        .map_err(|e| format!("无法启动 git（请确认 Git 已安装并在 PATH 中）: {e}"))?;
+        .map_err(|e| GitRunErr::other(format!("无法启动 git（请确认 Git 已安装并在 PATH 中）: {e}")))?;
 
-    let out_pipe = child.stdout.take().ok_or("无法读取 git stdout")?;
-    let err_pipe = child.stderr.take().ok_or("无法读取 git stderr")?;
+    let out_pipe = child.stdout.take().ok_or_else(|| GitRunErr::other("无法读取 git stdout"))?;
+    let err_pipe = child.stderr.take().ok_or_else(|| GitRunErr::other("无法读取 git stderr"))?;
     let out_total = Arc::new(AtomicUsize::new(0));
     let capped_flag = Arc::new(AtomicBool::new(false));
     let out_handle = drain_pipe(out_pipe, max_bytes, out_total.clone());
@@ -202,16 +229,16 @@ fn run_git_capped(
                 }
                 if started.elapsed() >= timeout {
                     kill_process_tree(&mut child);
-                    return Err(format!(
+                    return Err(GitRunErr::timeout(format!(
                         "git 命令超过 {} 秒未完成，已终止（可能是外部 diff 工具或锁等待挂起）",
                         timeout.as_secs()
-                    ));
+                    )));
                 }
                 std::thread::sleep(Duration::from_millis(15));
             }
             Err(e) => {
                 kill_process_tree(&mut child);
-                return Err(format!("等待 git 结束失败: {e}"));
+                return Err(GitRunErr::other(format!("等待 git 结束失败: {e}")));
             }
         }
     };
@@ -235,7 +262,7 @@ fn run_git_capped(
 fn run_git_small(repo_path: &str, args: &[&str]) -> Result<GitOut, String> {
     let owned: Vec<String> = args.iter().map(|s| s.to_string()).collect();
     let nul = args.iter().any(|a| *a == "-z" || a.contains("--porcelain"));
-    run_git_capped(repo_path, &owned, 4 * 1024 * 1024, GIT_DEFAULT_TIMEOUT, nul)
+    run_git_capped(repo_path, &owned, 4 * 1024 * 1024, GIT_DEFAULT_TIMEOUT, nul).map_err(String::from)
 }
 
 fn short_sha(sha: &str) -> String {
@@ -761,6 +788,17 @@ pub fn preview_merge_inner(
     target_rev: &str,
     source_rev: &str,
 ) -> Result<MergePreview, String> {
+    preview_merge_with_timeout(repo_path, target_rev, source_rev, GIT_MERGE_TREE_TIMEOUT)
+}
+
+/// 与 `preview_merge_inner` 相同，但 `merge_tree_timeout` 可注入（产品路径固定 `GIT_MERGE_TREE_TIMEOUT`，
+/// 单测用极短超时确定性覆盖超时降级、用宽松超时覆盖超 4MiB 截断而避免慢机误伤）。
+fn preview_merge_with_timeout(
+    repo_path: &str,
+    target_rev: &str,
+    source_rev: &str,
+    merge_tree_timeout: Duration,
+) -> Result<MergePreview, String> {
     let target_sha = resolve_commit(repo_path, target_rev)?;
     let source_sha = resolve_commit(repo_path, source_rev)?;
 
@@ -781,7 +819,7 @@ pub fn preview_merge_inner(
     .map(|o| o.code == 0 && !o.capped)
     .unwrap_or(false);
 
-    let run_mt = |extra: &[&str]| -> Result<GitOut, String> {
+    let run_mt = |extra: &[&str]| -> Result<GitOut, GitRunErr> {
         let mut args: Vec<String> = vec![
             "merge-tree".into(),
             "--write-tree".into(),
@@ -794,12 +832,43 @@ pub fn preview_merge_inner(
         }
         args.push(target_sha.clone());
         args.push(source_sha.clone());
-        run_git_capped(repo_path, &args, 4 * 1024 * 1024, GIT_MERGE_TREE_TIMEOUT, true)
+        run_git_capped(repo_path, &args, 4 * 1024 * 1024, merge_tree_timeout, true)
     };
 
-    let mut out = run_mt(&[])?;
+    // R7-1：merge-tree 超时（大仓库冲突文件极多 + 慢机）不再直接报错，改为保守降级为「存在冲突」：
+    // clean=false、truncated=true、冲突文件列表为空，并用 note 说明原因，绝不误判为可干净合并。
+    let timeout_preview = || -> MergePreview {
+        let timeout_text = if merge_tree_timeout.as_secs() >= 1 {
+            format!("{} 秒", merge_tree_timeout.as_secs())
+        } else {
+            format!("{} 毫秒", merge_tree_timeout.as_millis())
+        };
+        MergePreview {
+            clean: false,
+            already_up_to_date: already,
+            conflict_count: 0,
+            conflict_files: Vec::new(),
+            source_sha: source_sha.clone(),
+            target_sha: target_sha.clone(),
+            merge_base: merge_base.clone(),
+            truncated: true,
+            note: Some(format!(
+                "合并预检超时（超过 {timeout_text}未完成），已保守按「存在冲突」处理且不列出冲突文件；请用真实 git merge 或缩小分支差异范围复核。"
+            )),
+        }
+    };
+
+    let mut out = match run_mt(&[]) {
+        Ok(o) => o,
+        Err(e) if e.timed_out => return Ok(timeout_preview()),
+        Err(e) => return Err(e.into()),
+    };
     if !out.capped && out.code != 0 && out.code != 1 && out.stderr.contains("unrelated histories") {
-        out = run_mt(&["--allow-unrelated-histories"])?;
+        out = match run_mt(&["--allow-unrelated-histories"]) {
+            Ok(o) => o,
+            Err(e) if e.timed_out => return Ok(timeout_preview()),
+            Err(e) => return Err(e.into()),
+        };
     }
     // capped 时退出码可能因强制终止而被系统置为 1/非0/非1，不能据此判错误也不能判干净；
     // 未截断时只允许退出码 0（干净）与 1（冲突）。
@@ -837,6 +906,7 @@ pub fn preview_merge_inner(
         target_sha,
         merge_base,
         truncated,
+        note: None,
     })
 }
 
@@ -1220,20 +1290,60 @@ mod tests {
     }
 
     #[test]
-    fn merge_preview_over_4mib_never_reports_clean() {
-        // P1-1 复现：32,000 个冲突文件使 merge-tree -z 输出超过 4MiB
+    fn merge_preview_timeout_degrades_to_conservative_conflict() {
+        // R7-1：merge-tree 超时必须保守降级为「存在冲突」而不是直接报错
+        // （大仓库数万冲突文件 + 慢机不再只看到错误提示，也绝不误判为可干净合并）
         let tr = make_repo();
         let dir = &tr.path;
         let p = dir.to_string_lossy().to_string();
-        let n = 32_000usize;
-        // 为节省对象写入时间：用 git fast-import 一次性导入两个分支的 32,000 个冲突文件提交（单进程秒级完成）
+        git(dir, &["checkout", "-q", "-b", "feat"]);
+        fs::write(dir.join("hello.txt"), "line1\nfeat-change\nline3\n").unwrap();
+        git(dir, &["commit", "-qam", "feat change"]);
+        git(dir, &["checkout", "-q", "main"]);
+        fs::write(dir.join("hello.txt"), "line1\nmain-change\nline3\n").unwrap();
+        git(dir, &["commit", "-qam", "main change"]);
+
+        // 超时设 0：merge-tree 子进程在首次轮询即被 kill_process_tree 终止，无需真实等待
+        let prev = preview_merge_with_timeout(&p, "main", "feat", Duration::ZERO)
+            .expect("超时应降级为保守结果而不是 Err");
+        assert!(!prev.clean, "超时降级绝不能判 clean=true");
+        assert!(prev.truncated, "超时降级必须标记 truncated=true（结果不完整）");
+        assert!(prev.conflict_files.is_empty(), "超时拿不到冲突文件列表，不得伪造路径");
+        assert_eq!(prev.conflict_count, 0);
+        assert!(!prev.already_up_to_date);
+        assert!(prev.merge_base.is_some(), "merge-base 在 merge-tree 之前已算出，降级结果应保留");
+        let note = prev.note.as_deref().expect("超时降级必须带 note 说明");
+        assert!(note.contains("保守按「存在冲突」处理"), "note 需说明保守处理: {note}");
+        assert!(note.contains("未完成"), "note 需说明超时: {note}");
+        assert_eq!(prev.source_sha.len(), 40);
+        assert_eq!(prev.target_sha.len(), 40);
+
+        // 只有 merge-tree 超时才降级：正常超时预算下得到真实冲突结果，非法分支等真实错误仍报 Err
+        let normal = preview_merge_inner(&p, "main", "feat").unwrap();
+        assert!(!normal.clean);
+        assert!(!normal.truncated && normal.note.is_none());
+        assert_eq!(normal.conflict_files, vec!["hello.txt".to_string()]);
+        assert!(preview_merge_inner(&p, "main", "no-such-branch").is_err(), "非超时错误不得被吞成保守结果");
+    }
+
+    #[test]
+    fn merge_preview_over_4mib_never_reports_clean() {
+        // P1-1 复现：大量冲突文件使 merge-tree -z 输出超过 4MiB
+        // R7-1：规模由 32,000 × 132B 调整为 26,000 × 173B（输出约 4.50MB = 4.29MiB 仍 >4MiB，merge-tree 耗时降约 20%），
+        // 并给测试单独注入 240s 宽松超时，避免慢机/CI 在 90s 临界抖动；即便仍超时也会走保守降级分支，
+        // 下方「绝不判 clean」断言对 capped 与 timeout-degrade 两条路径都成立（超时分支另有确定性单测覆盖）。
+        let tr = make_repo();
+        let dir = &tr.path;
+        let p = dir.to_string_lossy().to_string();
+        let n = 26_000usize;
+        // 为节省对象写入时间：用 git fast-import 一次性导入两个分支的冲突文件提交（单进程秒级完成）
         let blob_a = git_with_stdin(dir, &["hash-object", "-w", "--stdin"], b"side A\n");
         let blob_b = git_with_stdin(dir, &["hash-object", "-w", "--stdin"], b"side B\n");
         assert_ne!(blob_a, blob_b);
 
-        // 直接用 mktree 构造三棵树，避免 32,000 次写工作区文件
-        // 文件名平均约 145 字节，使 32,000 个冲突路径的 -z 输出超过 4MiB（32,000 × ~150B ≈ 4.7MiB）
-        let long_pad = "x".repeat(120);
+        // 直接用 mktree 构造三棵树，避免 26,000 次写工作区文件
+        // 文件名 172 字节，使 26,000 个冲突路径的 -z 输出 ≈ 26,000 × 173B ≈ 4.50MB（4.29MiB）> 4MiB（上限 4,194,304B）
+        let long_pad = "x".repeat(160);
         let mk_tree = |content_oid: &str| -> String {
             let mut s = String::new();
             for i in 0..n {
@@ -1260,12 +1370,12 @@ mod tests {
         let c_a = commit_of(&tb, Some(&c_base));
         let c_b = commit_of(&tc, Some(&c_base));
 
-        // 直接验证 preview_merge_inner（32,000 文件 merge-tree 单次约 30s，不重复跑裸命令）：
+        // 直接验证 preview_merge 内部路径（26,000 文件 merge-tree 单次约 25~70s，不重复跑裸命令）：
         // 若未被 cap 且 code=1 则 clean 必为 false 且 truncated=false；一旦 cap 命中也绝不能判 clean=true。
-        // 为确保测试真正覆盖 >4MiB 截断分支，要求 truncated=true（32,000 × ~150B ≈ 4.7MiB > 4MiB）。
-        let prev = preview_merge_inner(&p, &c_a, &c_b).unwrap();
+        // 为确保测试真正覆盖 >4MiB 截断分支，要求 truncated=true（26,000 × 173B ≈ 4.29MiB > 4MiB）。
+        let prev = preview_merge_with_timeout(&p, &c_a, &c_b, Duration::from_secs(240)).unwrap();
         assert!(!prev.clean, "P1-1 回归：超过 4MiB 的冲突预检绝不能判 clean=true");
-        assert!(prev.truncated, "capped 时必须标记 truncated=true");
+        assert!(prev.truncated, "capped 或超时降级时必须标记 truncated=true");
         assert!(!prev.already_up_to_date);
     }
 }

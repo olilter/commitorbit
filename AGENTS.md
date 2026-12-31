@@ -1,7 +1,7 @@
 # CommitOrbit（星轨）项目指令（AGENTS.md）
 
 > 本文件是本项目的持久上下文，AI 助手在新对话开始工作前**必须先完整阅读**。
-> 最后更新：2026-12-31（M1/M2/M3/M4 全部完成并全量验收通过：含纯本地分叉归因与冲突行区间重叠归因；原云端 CodeHub 与 Ollama 方案已彻底废弃）。
+> 最后更新：2026-12-31（M1/M2/M3/M4 全部完成并全量验收通过：含纯本地分叉归因与冲突行区间重叠归因；原云端 CodeHub 与 Ollama 方案已彻底废弃；第七轮复审 R7-1 已修复：合并预检超时保守降级，Rust 单测 29 项）。
 > 与用户交流使用中文；用户是本科生（Git 基础尚在系统学习中），涉及 Git 底层概念（如分支指针、merge-base、reflog、CAS update-ref）时多用类比与图示解释。
 > 动手改代码前先核对第八节「已踩过的坑」，避免重复犯错；下一步做什么直接看第十节「下一步路线图」与第十一节「开场白」。
 
@@ -79,8 +79,8 @@ $env:Path = "$env:USERPROFILE\.cargo\bin;$env:Path"; cd src-tauri; cargo test --
 
 **修改完成后的最低验收标准**：
 1. `npm run build` 通过（内含 `vue-tsc --noEmit`）。
-2. `npm run test:layout`、`npm run test:m2`、`npm run test:m4`、`npm run test:regression` 通过（加固后实测：10 万布局约 200~230ms，拓扑违例 0，追加 5 万老节点位移 0；`bench-layout.mjs` 设有 2000ms / 3000ms 防退化阈值；gzip 后 JS 约 71.11 kB（第六轮 R6-1 取景/锚定修复后实测，以 `npm run build` 为准），Worker 分包约 11.21 kB）。
-3. 涉及 Rust 改动时：`cargo test --lib` 通过（第六轮 R6 复审修复后共 **28 项测试**，全部在 `std::env::temp_dir()` 自建仓或纯函数断言，不依赖 `E:\IDEA\codehub` 等固定路径；新增 `window_fit.rs` 3 项工作区窗口适配测试；cargo 同时只能跑一个，共用 `target` 目录锁，不要并发跑多个 cargo 命令）。`rustfmt`/`clippy` 组件已补装，`cargo clippy --all-targets -- -D warnings` 已 0 警告通过；存量历史代码尚未全仓 `cargo fmt`（避免无关格式化重排污染 diff）。
+2. `npm run test:layout`、`npm run test:m2`、`npm run test:m4`、`npm run test:regression` 通过（加固后实测：10 万布局约 200~230ms，拓扑违例 0，追加 5 万老节点位移 0；`bench-layout.mjs` 设有 2000ms / 3000ms 防退化阈值；gzip 后 JS 约 71.22 kB（第七轮 R7-1 预检超时提示后实测，以 `npm run build` 为准），Worker 分包约 11.21 kB）。
+3. 涉及 Rust 改动时：`cargo test --lib` 通过（第七轮 R7-1 后共 **29 项测试**，全部在 `std::env::temp_dir()` 自建仓或纯函数断言，不依赖 `E:\IDEA\codehub` 等固定路径；R7-1 新增 `merge_preview_timeout_degrades_to_conservative_conflict`（`Duration::ZERO` 使 merge-tree 首次轮询即被终止，确定性覆盖超时降级），`window_fit.rs` 3 项工作区窗口适配测试保留；**`merge_preview_over_4mib_never_reports_clean` 是 26,000 冲突文件的大数据用例，单跑约 60~70 秒、对机器负载敏感**（已瘦身并用 240 秒测试专用超时，本机全量 `cargo test --lib` 约 67 秒），慢机/CI 可单独 `cargo test --lib merge_preview_over_4mib` 复核；cargo 同时只能跑一个，共用 `target` 目录锁，不要并发跑多个 cargo 命令）。`rustfmt`/`clippy` 组件已补装，`cargo clippy --all-targets -- -D warnings` 已 0 警告通过；存量历史代码尚未全仓 `cargo fmt`（避免无关格式化重排污染 diff）。
 
 ---
 
@@ -92,7 +92,7 @@ $env:Path = "$env:USERPROFILE\.cargo\bin;$env:Path"; cd src-tauri; cargo test --
   - **M2-A `.git` 实时监听自动生长**：`watcher.rs` 只监听当前打开的 `.git`（过滤 `objects`/`logs`/`hooks`/`*.lock`/`gc.log`），350ms 静默防抖 + 1.6s 上限合并，后台线程 `app.emit("repo-changed", { path, gitDir })`；`refresh_repository` 后台重建会话并返回 `added` 差集与 `historyRewritten`；前端 `performRefresh` 前插新提交并用 `laneHints` + 共享 `offsets` Map + `compensateShift` 保证旧节点屏幕坐标不动、拖拽不丢。顶栏可暂停/恢复监听、立即同步。
   - **M2-B 行级 Diff 与双选对比**：`git_cli.rs` 提供 `get_commit_diff`、`compare_commits`（支持两点/三点 merge-base）、`get_worktree_diff`、`get_stash_diff`；`CommitDetail.files` 也补了真实 `additions`/`deletions`；原生 `DiffViewer.vue`（双行号、红绿行、hunk section、折叠预算、可加宽右栏），支持单提交、双选两点/三点、工作区 3 种 scope 与 Stash diff。
   - **M2-C 工作区/Stash 虚拟节点**：工作区非空时合成 `UNCOMMITTED`（lane 0 青色虚线空心环，顶栏「未提交改动」按钮直达），枚举 `logs/refs/stash` 最近 50 条合成 `STASH-<oid12>`（lane 1~3 轮换琥珀虚线环，`parents` 指向各自 `baseSha`）；点击看对应 diff。
-  - **M2-D 合并冲突预检红绿弧**：`git merge-tree` 预检命令 `preview_merge`；`RelationLink` 新增 `status: 'clean'`（绿实线弧）、`kind: 'merge'`、`conflictFiles`、`detailHint`；支持 0 选区双分支下拉预检、双选「将②合入①/将①合入②」；图上徽章 hover 浮冲突文件列表、点击徽章 `focusPair` 定位中点，右上常驻 `PrecheckList.vue` 卡片可移除或展开完整列表。
+  - **M2-D 合并冲突预检红绿弧**：`git merge-tree` 预检命令 `preview_merge`；`RelationLink` 新增 `status: 'clean'`（绿实线弧）、`kind: 'merge'`、`conflictFiles`、`detailHint`；支持 0 选区双分支下拉预检、双选「将②合入①/将①合入②」；图上徽章 hover 浮冲突文件列表、点击徽章 `focusPair` 定位中点，右上常驻 `PrecheckList.vue` 卡片可移除或展开完整列表。R7-1：merge-tree 超时时保守降级为 `clean:false / truncated:true / conflictFiles:[]` 并带 `note` 说明（前端显示「预检超时（保守按冲突）」），绝不误判为可干净合并。
 - **M3 已全部完成并实测通过（build / test:layout / test:m2 / cargo test 11 项 / exe:debug 打包全绿）**：
   - **M3-A 本地分支/标签创建与检出**：`src-tauri/src/ops.rs` 提供 `create_branch`（`git switch -c` 或 `git branch`，起点解析为 40 位 commit SHA）、`switch_branch`（本地分支 `git switch`，tag/commit 用 `git switch --detach`）、`create_tag`（轻量或 `-a -m` 附注标签，`GIT_EDITOR=true`）。全部返回结构化 `Result<RepoInfo, OpsError>`（`code/message/files/stderr`），覆盖 `WORKTREE_DIRTY_CONFLICT`（解析冲突文件列表，绝不 `-f` 强切）、`INDEX_LOCKED`（不删 lock）、`REF_EXISTS`、`INVALID_REF_NAME`、`INVALID_REV`、`TIMEOUT`。前端 `src/components/BranchPanel.vue`（顶栏「分支」下拉 + 详情栏「以此为起点建分支/标签」），写后立即主动 `performRefresh(false)`。
   - **M3-B 全局 Undo 安全快照**：`AppState` 内存 `undo_stacks`（按规范路径分仓库，上限 50 条，重启清空，只撤本工具写操作），IPC `list_undo_stack`（栈顶在 `[0]`）与 `undo_last`。switch 回退走 `git switch`（脏工作区冲突拒绝且文件不变、栈顶保留供重试，绝不 `reset --hard`）；新分支/tag 回退用 `update-ref -d <ref> <expectedNewOid>` 原子 CAS。`create_branch(checkout=true)` 复合回退顺序：先 CAS 预检 → `git switch` 回原 HEAD → `update-ref -d` 删新分支。CAS 冲突返回 `CAS_CONFLICT` 并将该过期栈顶移出（仓库保持原样，避免卡死后续撤销）。顶栏「撤销 ↩(N)」按钮 tooltip 显示下一条将撤操作。
@@ -168,7 +168,7 @@ E:\commitorbit\
 | `get_worktree_overview` | `{ path }` | `Promise<WorktreeOverview>` | `git status --porcelain=v1 -z --untracked-files=normal`（不递归未跟踪大目录）：`{ hasChanges, staged, unstaged, untracked, untrackedPaths, truncated }`（`truncated=true` 表示 status 超 4MiB 截断，此时被 kill 的非零退出码在 `capped=true` 时放行并返回 Ok 部分结果，计数仅为下限，UI 已提示「已截断」） |
 | `get_worktree_diff` | `{ path, scope }` | `Promise<DiffResult>` | `scope: 'all' \| 'unstaged' \| 'staged'`（分别对应 diff HEAD、diff、diff --cached） |
 | `get_stash_diff` | `{ path, sha }` | `Promise<DiffResult>` | `sha` 传真实 stash commit OID（或 `stash@{0}`），对第一父 diff |
-| `preview_merge` | `{ path, target, source }` | `Promise<MergePreview>` | 把 source 合入 target 的内存演练（不取反！target=ours/合入目标）；返回 `{ clean, alreadyUpToDate, conflictCount, conflictFiles(前200), truncated, sourceSha, targetSha, mergeBase }`（`truncated=true` 表示超 4MiB 截断，`clean` 强制 false） |
+| `preview_merge` | `{ path, target, source }` | `Promise<MergePreview>` | 把 source 合入 target 的内存演练（不取反！target=ours/合入目标）；返回 `{ clean, alreadyUpToDate, conflictCount, conflictFiles(前200), truncated, sourceSha, targetSha, mergeBase, note? }`（`truncated=true` 表示超 4MiB 截断或 merge-tree 超时保守降级，`clean` 强制 false；R7-1：超时降级时 `conflictFiles=[]`、`note` 给出「预检超时…保守按存在冲突处理」说明，正常结果不序列化 `note`） |
 | `stop_repository_watch` | `{}` | `Promise<void>` | 停止并清空当前 Rust 监听器（切换/关闭仓库前调用） |
 | `create_branch` | `{ path, name, startPoint?, checkout }` | `Promise<RepoInfo>` | `git branch` / `git switch -c`；`startPoint` 解析为 commit SHA；错误为结构化 `OpsError`（含 `WORKTREE_DIRTY_CONFLICT`） |
 | `switch_branch` | `{ path, name, detach? }` | `Promise<RepoInfo>` | 本地分支 `git switch`；`detach=true` 走 `git switch --detach <commitSha>` |
@@ -280,6 +280,10 @@ E:\commitorbit\
     - **横向星轨顶部留白不可回退**：orbit 下 lane 0 的世界 `y=0` 就是主链，`GraphRenderer.resetView()` 必须走 `viewport.ts` 的 `orbitDefaultCamera(view)`（`cam.y = (view.height*0.5 - ORBIT_TOP_PAD)/scale`，`ORBIT_TOP_PAD = 72` 覆盖节点半径 + 上方两行标签），否则线性仓库打开时主链贴画布顶边被切半。
     - **`resize()` 必须锚定相机**：视口尺寸变化（最大化/还原/拖动窗口）时用 `anchorCameraOnResize(cam, prevView, nextView)` 以画布左上角为锚重算 `cam.x/cam.y`，保持图上每个点的屏幕位置不变；否则 `view.height` 变化会让横向主链漂移出可视区。`scripts/test-m2.mjs` 的 `orbit-camera-framing` 块断言 `worldToScreen((0,0)).y ≥ 60`、lane 1 可见与 900→800 resize 后主链仍在 `[60, height-60]`。
     - **窗口适配**：默认窗口 1440×860，且 `lib.rs` 的 `setup` 调用 `fit_main_window`（纯函数在 `window_fit.rs`，3 项单测）：仅在窗口外框超出显示器工作区时按「外框−内框」的标题栏/边框厚度换算内框尺寸并居中，未超出不打扰系统摆放。
+15. **R7 复审修复契约（合并预检超时保守降级与大数据单测稳定性，后续不得回退）**：
+    - **超时降级而非报错**：`run_git_capped` 改为返回结构化 `GitRunErr { timed_out, message }`，并 `impl From<GitRunErr> for String`（既有 `?` 调用方零改动；`run_git_small` 尾部 `map_err(String::from)`）。`preview_merge_with_timeout` 只在 **merge-tree 步骤超时**时返回保守结果 `MergePreview { clean: false, truncated: true, conflict_count: 0, conflict_files: [], note: Some("合并预检超时…保守按「存在冲突」处理…") }`，保留已算出的 `merge_base` 与 `already_up_to_date`；非法 rev、merge-base 失败、merge-tree 非 0/1 退出码等真实错误仍必须返回 `Err`，不得被吞成保守结果。`MergePreview.note` 用 `#[serde(skip_serializing_if = "Option::is_none")]`，正常结果序列化形状不变（`ipc_tests.rs` 有断言）。前端 `note` 存在时：预检卡片状态胶囊「预检超时（保守）」+ 琥珀色说明、弧线 label「预检超时（保守按冲突）」、`conflictFiles` 为空时隐藏「高亮冲突来源提交」按钮（不伪造冲突路径）。
+    - **测试专用超时参数**：`preview_merge_inner` 永远用产品常量 `GIT_MERGE_TREE_TIMEOUT`（90s）；`preview_merge_with_timeout` 仅供单测注入更短/更长超时（`Duration::ZERO` 确定性覆盖降级分支），**不要为迁就测试改产品默认超时**。
+    - **4MiB 大数据用例规模核算**：`merge_preview_over_4mib_never_reports_clean` 用 26,000 文件 × 173B/条（文件名 `f-xxxxx-` + 160 个 `x` + `.txt`，含 NUL）≈ 4.50MB（4.29MiB）> 4,194,304B 上限，测试超时 240s；单跑约 60~70 秒、对机器负载敏感（慢机可能 ~100 秒，紧急可单独 `cargo test --lib merge_preview_over_4mib`）。调整规模或填充长度时必须重新核算 `n × (文件名字节数 + 1) > 4,194,304`，并保留 `!clean && truncated && !already_up_to_date` 断言；若机器极慢触发 240s 超时，降级结果同样满足这些安全断言（超时分支另有确定性单测覆盖）。
 
 ---
 

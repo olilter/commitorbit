@@ -443,9 +443,11 @@ export const useGraphStore = defineStore('graph', () => {
         ? '已包含'
         : p.clean
           ? '可干净合并'
-          : p.truncated
-            ? `冲突很多（已截断）`
-            : `${p.conflictCount} 个冲突文件`
+          : p.note
+            ? '预检超时（保守按冲突）'
+            : p.truncated
+              ? `冲突很多（已截断）`
+              : `${p.conflictCount} 个冲突文件`
       out.push({
         sourceSha: p.sourceSha,
         targetSha: p.targetSha,
@@ -456,9 +458,11 @@ export const useGraphStore = defineStore('graph', () => {
         detailHint: `${p.sourceLabel} 合入 ${p.targetLabel}${
           isClean
             ? '：三方合并无冲突（绿色实线弧）'
-            : p.truncated
-              ? '：冲突文件过多，预检输出超过 4MB 已截断；系统保守按冲突展示，绝不会误判为可干净合并（红色弧）'
-              : '：三方合并存在冲突（红色弧，悬停查看文件）'
+            : p.note
+              ? '：合并预检超时，系统保守按存在冲突处理且不列出冲突文件（红色弧）；请用真实 git merge 或缩小分支差异范围复核'
+              : p.truncated
+                ? '：冲突文件过多，预检输出超过 4MB 已截断；系统保守按冲突展示，绝不会误判为可干净合并（红色弧）'
+                : '：三方合并存在冲突（红色弧，悬停查看文件）'
         }`
       })
       mergePairs.add([p.sourceSha, p.targetSha].sort().join('|'))

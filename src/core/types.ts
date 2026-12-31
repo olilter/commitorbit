@@ -110,8 +110,10 @@ export interface MergePreview {
   sourceSha: string
   targetSha: string
   mergeBase: string | null
-  /** 预检输出超过 4MiB 被截断：此时 clean 必为 false，前端提示结果过大未完全列出 */
+  /** 预检输出超过 4MiB 被截断（或预检超时保守降级）：此时 clean 必为 false，前端提示结果不完整 */
   truncated?: boolean
+  /** R7-1：预检超时降级说明；存在时表示结果保守按「存在冲突」处理且 conflictFiles 不可用（clean 必为 false） */
+  note?: string | null
 }
 
 export interface RefreshResult {

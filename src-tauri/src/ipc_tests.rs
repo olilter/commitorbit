@@ -153,6 +153,7 @@ fn ipc_commands_and_git_watch_event_end_to_end() {
     assert_eq!(prev_conflict["clean"].as_bool(), Some(false));
     assert_eq!(prev_conflict["conflictCount"].as_u64(), Some(1));
     assert_eq!(prev_conflict["conflictFiles"][0].as_str(), Some("code.rs"));
+    assert!(prev_conflict.get("note").is_none(), "R7-1：正常预检结果不应序列化 note 字段");
 
     // M3-C：find_conflict_commits camelCase conflictFiles 列表查询，精确返回两侧改冲突文件的提交
     let feat_sha = page["commits"].as_array().unwrap().iter()
