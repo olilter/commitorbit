@@ -1,7 +1,7 @@
 # CommitOrbit（星轨）项目指令（AGENTS.md）
 
 > 本文件是本项目的持久上下文，AI 助手在新对话开始工作前**必须先完整阅读**。
-> 最后更新：2026-12-31（M1/M2/M3/M4 全部完成并全量验收通过：含纯本地分叉归因与冲突行区间重叠归因；原云端 CodeHub 与 Ollama 方案已彻底废弃；第七轮复审 R7-1 已修复：合并预检超时保守降级，Rust 单测 29 项）。
+> 最后更新：2026-12-31（M1/M2/M3/M4 全部完成并全量验收通过：含纯本地分叉归因与冲突行区间重叠归因；原云端 CodeHub 与 Ollama 方案已彻底废弃；第七轮复审 R7-1 已修复：合并预检超时保守降级，Rust 单测 29 项；**第八轮复审完全签收、R7-1 关闭，0 个待修缺陷，项目处于可交付状态**）。
 > 与用户交流使用中文；用户是本科生（Git 基础尚在系统学习中），涉及 Git 底层概念（如分支指针、merge-base、reflog、CAS update-ref）时多用类比与图示解释。
 > 动手改代码前先核对第八节「已踩过的坑」，避免重复犯错；下一步做什么直接看第十节「下一步路线图」与第十一节「开场白」。
 
@@ -284,6 +284,10 @@ E:\commitorbit\
     - **超时降级而非报错**：`run_git_capped` 改为返回结构化 `GitRunErr { timed_out, message }`，并 `impl From<GitRunErr> for String`（既有 `?` 调用方零改动；`run_git_small` 尾部 `map_err(String::from)`）。`preview_merge_with_timeout` 只在 **merge-tree 步骤超时**时返回保守结果 `MergePreview { clean: false, truncated: true, conflict_count: 0, conflict_files: [], note: Some("合并预检超时…保守按「存在冲突」处理…") }`，保留已算出的 `merge_base` 与 `already_up_to_date`；非法 rev、merge-base 失败、merge-tree 非 0/1 退出码等真实错误仍必须返回 `Err`，不得被吞成保守结果。`MergePreview.note` 用 `#[serde(skip_serializing_if = "Option::is_none")]`，正常结果序列化形状不变（`ipc_tests.rs` 有断言）。前端 `note` 存在时：预检卡片状态胶囊「预检超时（保守）」+ 琥珀色说明、弧线 label「预检超时（保守按冲突）」、`conflictFiles` 为空时隐藏「高亮冲突来源提交」按钮（不伪造冲突路径）。
     - **测试专用超时参数**：`preview_merge_inner` 永远用产品常量 `GIT_MERGE_TREE_TIMEOUT`（90s）；`preview_merge_with_timeout` 仅供单测注入更短/更长超时（`Duration::ZERO` 确定性覆盖降级分支），**不要为迁就测试改产品默认超时**。
     - **4MiB 大数据用例规模核算**：`merge_preview_over_4mib_never_reports_clean` 用 26,000 文件 × 173B/条（文件名 `f-xxxxx-` + 160 个 `x` + `.txt`，含 NUL）≈ 4.50MB（4.29MiB）> 4,194,304B 上限，测试超时 240s；单跑约 60~70 秒、对机器负载敏感（慢机可能 ~100 秒，紧急可单独 `cargo test --lib merge_preview_over_4mib`）。调整规模或填充长度时必须重新核算 `n × (文件名字节数 + 1) > 4,194,304`，并保留 `!clean && truncated && !already_up_to_date` 断言；若机器极慢触发 240s 超时，降级结果同样满足这些安全断言（超时分支另有确定性单测覆盖）。
+16. **R8 复审签收与交付收尾（后续不得回退）**：
+    - 第八轮只读复审完全签收：R7-1a~R7-1e 全部通过，Rust 单测 29/29、前端独立断言 26/26、`typecheck` / `test:layout` / `test:m2` / `test:m4` / `test:regression` / `build` / `clippy` 全绿，0 个 P1/P2/P3 待修缺陷。观察项 O-1（降级保留 `already_up_to_date`）、O-2（unrelated-histories 重试超时无独立单测）、O-3（生产 90s 超时取舍）均为有意行为，**无需改动**。
+    - `.workbuddy/`（工作日志目录）已加入 `.gitignore`，属于会话/代理工作数据而非项目代码；不要提交或依赖它。
+    - 交付基线为 `main` 的 `66a9d10`，最终 Release EXE 必须基于该提交重新构建（`npm run exe:release`，会先跑 `npm run build`），不要交付早于该提交的旧 EXE。
 
 ---
 
@@ -307,7 +311,7 @@ E:\commitorbit\
 
 ## 十、路线图状态（M1 → M2 → M3 → M4 已全部完成）
 
-> **当前状态（2026-12-31）**：M1、M2、M3（A/B/C）与 **M4（A 分叉归因视图 / B 冲突行级归因）均已全部完成并通过全量验收**。下文 M3、M4 小节保留作设计契约参考；后续仅做第十节末尾「非阻塞可优化项」或用户新提的需求。若用户要求提交基线，先确认再把 M3+M4 一起 commit 为简洁英文 commit。
+> **当前状态（2026-12-31）**：M1、M2、M3（A/B/C）与 **M4（A 分叉归因视图 / B 冲突行级归因）均已全部完成并通过全量验收**，七轮审查问题全部闭环，第八轮复审完全签收（0 待修缺陷，交付基线 `66a9d10`）。下文 M3、M4 小节保留作设计契约参考；后续仅做第十节末尾「非阻塞可优化项」或用户新提的需求。若用户要求提交基线，先确认再把变更 commit 为简洁英文 commit。
 
 ### 0. 历史说明：M3 开工前准备动作（已执行完毕，存档备查）
 

@@ -123,9 +123,11 @@ cd src-tauri; $env:Path = "$env:USERPROFILE\.cargo\bin;$env:Path"; cargo test --
 - **第六轮复审修复（R6-1 / R6-2 / R6-3）**：横向星轨默认取景为主链（世界 y=0）保留 72px 顶部留白（`viewport.ts` 的 `ORBIT_TOP_PAD` / `orbitDefaultCamera`），打开线性仓库不再贴顶裁切；窗口尺寸变化时 `GraphRenderer.resize()` 以画布左上角为锚重算相机（`anchorCameraOnResize`），最大化/还原不再漂移；默认窗口高度改 860 并在启动时按显示器工作区自动缩小居中（`window_fit.rs`）；README/AGENTS 写明 WebView2 `--no-sandbox` 回退的缘由与覆盖方式。
 - **第七轮复审修复（R7-1）**：合并预检 `merge-tree` 超时从「直接报错」改为保守降级（`clean:false / truncated:true / conflictFiles:[]` + `note` 说明，绝不误判可干净合并；`run_git_capped` 用结构化 `GitRunErr.timed_out` 区分超时与其他失败，前端预检卡/弧线徽章同步显示「预检超时（保守按冲突）」）；`preview_merge_with_timeout` 提供测试专用超时参数，新增确定性超时降级单测；超 4MiB 大数据用例由 32,000 文件调整为 26,000 × 173B（输出约 4.5MB 仍超 4MiB）、测试超时放宽到 240 秒，消除慢机 90 秒临界抖动，Rust 单测 29 项全绿。
 
+- **第八轮复审（R8）签收与收尾**：第八轮只读复审对 R7-1 逐项核验全部通过（Rust 单测 29/29，全量约 66 秒；前端真实 store + 真实 `PrecheckList.vue` SSR 26/26 断言通过；`typecheck` / `test:layout` / `test:m2` / `test:m4` / `test:regression` / `build` / `clippy` 全绿），**0 个待修缺陷（P1/P2/P3）**；仅余 4 条观察项 O-1~O-3 无需处理、O-4 仓库卫生已处理（`.workbuddy/` 加入 `.gitignore`）。最终交付的 `src-tauri/target/release/commitorbit.exe` 已基于 `66a9d10` 重新构建，确保包含 R7-1 超时保守降级修复。
+
 ## 路线图状态
 
 > **产品原则**：CommitOrbit 始终是**纯本地、零外部服务依赖的轻量单文件桌面工具**（双击 EXE 即用，不要求联网或运行其他服务）。
 > 原「对接 CodeHub 云端 API 拉取 PR」与「接入 Ollama 本地大模型解释冲突」方案已于 2026-12-31 **明确废弃**。「为什么会分叉 / 为什么会冲突」全部改由**确定性本地算法**回答。
 >
-> **截至 2026-12-31，规划中的 M1 → M2 → M3 → M4 四个里程碑已全部实现，并通过七轮代码审查加固**（`build` / `test:layout` / `test:m2` / `test:m4` 11 项 / `test:regression` 8 组 / `cargo test` 29 项全绿；第二轮复审 NEW-1/2/3 与 R-1/R-2/R-3、第三轮复审 NEW-4/NEW-5/NEW-6、第四轮复审 R4-1~R4-4、第六轮复审 R6-1~R6-3、第七轮复审 R7-1 均已修复并补回归测试）。
+> **截至 2026-12-31，规划中的 M1 → M2 → M3 → M4 四个里程碑已全部实现，并通过八轮代码审查加固**（`build` / `test:layout` / `test:m2` / `test:m4` 11 项 / `test:regression` 8 组 / `cargo test` 29 项全绿；第二轮复审 NEW-1/2/3 与 R-1/R-2/R-3、第三轮复审 NEW-4/NEW-5/NEW-6、第四轮复审 R4-1~R4-4、第六轮复审 R6-1~R6-3、第七轮复审 R7-1 均已修复并补回归测试；**第八轮复审完全签收，R7-1 关闭，项目处于可交付状态**）。
