@@ -109,7 +109,8 @@ $env:Path = "$env:USERPROFILE\.cargo\bin;$env:Path"; cd src-tauri; cargo test --
   - **前端**：`src/core/commit.ts`（暂存判定、状态徽标、200 行折叠、提交信息校验）；`services/git.ts` 6 个封装；`stores/graph.ts` 新增 `worktreeChanges` / `commitMessage`（按仓库路径草稿 `commitDrafts`、刷新不清空、切仓库保存旧草稿恢复新草稿）/ `commitBusy` / `commitNotice` / `commitError` / `commitPreview` / `stagedCount` / `recentSubjects` 与 `loadWorktreeChanges` / `loadCommitPreview` / `toggleStage` / `stageAll` / `unstageAll` / `submitCommit`；选中 `WORKTREE_SHA` 才加载列表；`App.vue` 在工作区节点渲染 `CommitWorkbench.vue`（压测/非 local 模式仅保留只读 Diff），原三档工作区 Diff 收进 `<details>` 折叠区，`panelWide` 在工作台选中时自动加宽，Undo tooltip 直接显示 `提交 "…"` 标签。
   - **测试**：Rust 46 项全绿（M5 新增 R1–R16 共 17 项 + IPC 往返 `>= 3` 处断言）；`npm run test:m5` 118 断言全绿；`test:layout` / `test:m2` / `test:m4` / `test:regression` / `typecheck` / `build` / `clippy` 全绿；Release EXE 已重建（16:33，约 14.32MB）并做 6 秒启动烟雾验证未崩溃。
   - **T10 实测（Release 模式临时探针，100,000 提交线性仓库）**：打开/`reload_info` ≈ 689ms；`get_worktree_changes` ≈ 69ms；`stage_paths`（含会话重载）≈ 784ms；`commit_worktree_inner`（含 `git commit -F -` 与 `reload_info`）≈ 965ms（<1s）；`undo_last_inner` ≈ 248ms。旧节点零位移与 5 万已加载前缀快路径由 `test:m2` / `test:layout` / `test:regression` 断言保障。
-  - **未完成/待补**：M5 后的独立复审（沿用前八轮只读复审流程）；README 交互截图（本次未做 GUI 自动化截图，沿用现有 overview 截图）；远端同步（本地新增提交尚未 push，远端 main 为 `5720eac` / 本地因时区规范化 SHA 不同，同步前需按 README/历史做法对齐基准，勿 `push --force`）。
+  - **未完成/待补**：M5 后的独立复审（沿用前八轮只读复审流程）；README 交互截图（本次未做 GUI 自动化截图，沿用现有 overview 截图）。
+  - **远端同步（已完成，2026-12-31 16:54）**：4 个 M5 提交经 GitHub Git Data API 追加到远端 `olilter/commitorbit` 的 `main`（远端头 `6cca53d`，父链 `5720eac → 41ed7db → 2856806 → d71935de → 6cca53d`）；远端树 `7556d163` 与本地 `6942192` 的树逐字节一致，SHA 仅因 GitHub 将时间规范化为 UTC 而不同。后续本地提交沿用同一做法（本机 HTTPS 直连受限），勿 `push --force`。
 
 ---
 
@@ -339,7 +340,7 @@ E:\commitorbit\
 
 ## 十、路线图状态（M1 → M5 已全部完成；M5 独立复审待补）
 
-> **当前状态（2026-12-31）**：M1、M2、M3（A/B/C）、**M4（A 分叉归因视图 / B 冲突行级归因）** 与 **M5（星轨内提交工作台，按 `docs/PLAN-M5-COMMIT.md`）** 均已实现并通过自动化验收，前八轮复审问题全部闭环（第八轮完全签收，交付基线 `66a9d10`，收尾 `4da1580`，其后为 M5 计划文档与实现提交）。**注意**：原 `PLAN-M5-COMMIT.md` §7 中提到的基线 `6b8c709` 为文档落盘时的本地 main 头，M5 实施提交在其后；本地尚未 push 到 GitHub 远端（本机 HTTPS 直连受限，历史上传走 Git Data API，远端 main 与本地因时区规范化 SHA 不同但文件树一致）。下文 M3、M4 小节保留作设计契约参考；若用户要求提交基线，先确认再把变更 commit 为简洁英文 commit。M5 落地后的独立复审（沿用前八轮只读复审流程）与 README 交互截图是当前唯一待补事项。
+> **当前状态（2026-12-31）**：M1、M2、M3（A/B/C）、**M4（A 分叉归因视图 / B 冲突行级归因）** 与 **M5（星轨内提交工作台，按 `docs/PLAN-M5-COMMIT.md`）** 均已实现并通过自动化验收，前八轮复审问题全部闭环（第八轮完全签收，交付基线 `66a9d10`，收尾 `4da1580`，其后为 M5 计划文档与实现提交）。**注意**：原 `PLAN-M5-COMMIT.md` §7 中提到的基线 `6b8c709` 为文档落盘时的本地 main 头，M5 实施提交在其后；已 push 到 GitHub 远端 `olilter/commitorbit`（本机 HTTPS 直连受限，上传走 Git Data API；远端 main 头 `6cca53d` 与本地 `6942192` 文件树一致 `7556d163`，SHA 因时间规范化不同；后续本地提交仍走同一做法，勿 `push --force`）。下文 M3、M4 小节保留作设计契约参考；若用户要求提交基线，先确认再把变更 commit 为简洁英文 commit。M5 落地后的独立复审（沿用前八轮只读复审流程）与 README 交互截图是当前唯一待补事项。
 
 ### M5 星轨内提交（已完成，设计任务书见 `docs/PLAN-M5-COMMIT.md`）
 - 范围：`UNCOMMITTED` 节点 → 提交工作台（勾选暂存 → 本次提交预览 → 填写信息 → 提交 → 星轨生长新节点 → 可安全撤销）。明确**不做**：`--amend`、`--no-verify`/跳过 hooks、丢弃改动、`reset --hard`、交互式 rebase、push/pull、AI 生成提交信息。
