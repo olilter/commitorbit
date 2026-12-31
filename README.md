@@ -72,6 +72,10 @@ npm run exe:release
 # Debug EXE（增量编译快，仅用于快速调试）
 npm run exe:debug
 # 产物：E:\commitorbit\src-tauri\target\debug\commitorbit.exe（约 23 MB）
+
+# 把已打包的 Release EXE 导出到好找的位置（不重新编译）
+npm run exe:export            # → 仓库根目录 release\CommitOrbit.exe
+npm run exe:export:desktop    # → 另复制一份到桌面 CommitOrbit.exe，双击即可启动
 ```
 
 > **Debug vs Release 性能差异**：未开优化的 Rust `gix` 遍历在 10 万提交仓库上，Debug EXE 打开约 5.65s、无变化刷新约 7.58s；Release EXE（`lto = "thin"`、`codegen-units = 1`）分别约 **0.48s / 0.50s**。因此验证大仓库流畅度时请使用 `exe:release`。

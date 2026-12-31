@@ -124,6 +124,7 @@ E:\commitorbit\
 │   ├── gen-icon.mjs           # 纯 Node zlib 生成图标（改图标跑 npm run icons，勿用 PowerShell Add-Type）
 │   ├── bench-layout.mjs       # 10 万布局性能与不变量测试脚本（npm run test:layout）
 │   ├── gui-perf.mjs           # GUI 拖动/缩放帧率实测与录屏（npm run test:gui-perf）：Release EXE + WebView2 CDP + fast-import 夹具，产出 docs/perf/gui-fps.json、docs/screenshots/gui-drag-zoom.gif
+│   ├── export-exe.mjs         # 把已打包的 Release EXE 导出到 release/CommitOrbit.exe（npm run exe:export），加 --desktop 另复制一份到桌面（exe:export:desktop）；只复制不编译
 │   ├── test-m2.mjs            # M2 前插合并/泳道保持/镜头补偿/Diff 解析测试（npm run test:m2）
 │   ├── test-m4.mjs            # M4-B 行号区间重叠纯函数测试（npm run test:m4）
 │   ├── test-m5.mjs            # M5 提交工作台回归（npm run test:m5）：真实 store F1–F7 + CommitWorkbench.vue SSR F8
@@ -310,7 +311,7 @@ E:\commitorbit\
 16. **R8 复审签收与交付收尾（后续不得回退）**：
     - 第八轮只读复审完全签收：R7-1a~R7-1e 全部通过，Rust 单测 29/29、前端独立断言 26/26、`typecheck` / `test:layout` / `test:m2` / `test:m4` / `test:regression` / `build` / `clippy` 全绿，0 个 P1/P2/P3 待修缺陷。观察项 O-1（降级保留 `already_up_to_date`）、O-2（unrelated-histories 重试超时无独立单测）、O-3（生产 90s 超时取舍）均为有意行为，**无需改动**。
     - `.workbuddy/`（工作日志目录）已加入 `.gitignore`，属于会话/代理工作数据而非项目代码；不要提交或依赖它。
-    - 交付基线为 `main` 的 `66a9d10`，最终 Release EXE 必须基于该提交重新构建（`npm run exe:release`，会先跑 `npm run build`），不要交付早于该提交的旧 EXE。M5 后 Release EXE 已基于 M5 提交重建（见第四节当前进度），后续改动仍需保持「EXE 晚于最后一次代码提交」。
+    - 交付基线为 `main` 的 `66a9d10`，最终 Release EXE 必须基于该提交重新构建（`npm run exe:release`，会先跑 `npm run build`），不要交付早于该提交的旧 EXE。M5 后 Release EXE 已基于 M5 提交重建（见第四节当前进度），后续改动仍需保持「EXE 晚于最后一次代码提交」。**导出分发**：`npm run exe:export`（→ 仓库根 `release/CommitOrbit.exe`，该目录已在 `.gitignore`，勿提交二进制）与 `npm run exe:export:desktop`（另复制一份到 `%USERPROFILE%\Desktop\CommitOrbit.exe`，双击即用；单文件内嵌前端，不写注册表、不装服务；脚本会发现「源码比 EXE 新」并提醒重打包）。
 17. **M5 提交写操作契约（后续改动不得回退）**：
     - **提交只增历史、不重写历史；任何路径都不碰工作区文件内容**：`commit_worktree` 仅调用 `git commit -F -`（信息走 stdin，不跳过 `pre-commit`/`commit-msg` 等任何 hooks，不加 `--no-verify`、不做 `--amend`、不 force），错误透传 stderr（去 ANSI、截 4000 字）。禁止加入 amend / 丢弃改动 / `reset --hard` / 交互式 rebase / push-pull / AI 生成提交信息（非目标）。
     - **撤销提交只用 `git update-ref` CAS，不用 `reset`**：分支走 `update-ref refs/heads/x <old> <new>`；detached 场景 `ref_full_name == "HEAD"` 必须走 `update-ref --no-deref HEAD <old> <new>`（普通 `update-ref HEAD` 会顺着符号引用误动分支）；根提交（`old_oid = None`）走 `update-ref -d <ref> <new>` 删除分支回到 unborn，index 保留暂存；CAS 冲突返回 `CAS_CONFLICT` 并将过期条目移出栈（外部新提交绝不回退），`HEAD_DRIFTED`/`UNDO_EMPTY`/`UNDO_CONFLICT` 语义沿用。提交后须校验 `HEAD^1`（根提交无父）与当前 HEAD 分支均与提交前快照一致才压撤销条目，否则只返回 `note` 不登记。
