@@ -79,7 +79,7 @@ $env:Path = "$env:USERPROFILE\.cargo\bin;$env:Path"; cd src-tauri; cargo test --
 
 **修改完成后的最低验收标准**：
 1. `npm run build` 通过（内含 `vue-tsc --noEmit`）。
-2. `npm run test:layout`、`npm run test:m2`、`npm run test:m4`、`npm run test:regression` 通过（加固后实测：10 万布局约 200~230ms，拓扑违例 0，追加 5 万老节点位移 0；`bench-layout.mjs` 设有 2000ms / 3000ms 防退化阈值；gzip 后 JS 约 72.57KB（72.57 kB，以 `npm run build` 实测为准），Worker 分包约 11.21KB）。
+2. `npm run test:layout`、`npm run test:m2`、`npm run test:m4`、`npm run test:regression` 通过（加固后实测：10 万布局约 200~230ms，拓扑违例 0，追加 5 万老节点位移 0；`bench-layout.mjs` 设有 2000ms / 3000ms 防退化阈值；gzip 后 JS 约 70.91 kB（移除内置压测入口后实测，以 `npm run build` 为准），Worker 分包约 11.21 kB）。
 3. 涉及 Rust 改动时：`cargo test --lib` 通过（四轮 R4 复审收尾后共 **25 项测试**，全部在 `std::env::temp_dir()` 自建仓，不依赖 `E:\IDEA\codehub` 等固定路径；cargo 同时只能跑一个，共用 `target` 目录锁，不要并发跑多个 cargo 命令）。`rustfmt`/`clippy` 组件已补装，`cargo clippy --all-targets -- -D warnings` 已 0 警告通过；存量历史代码尚未全仓 `cargo fmt`（避免无关格式化重排污染 diff）。
 
 ---
@@ -136,7 +136,7 @@ E:\commitorbit\
     │   ├── diff.ts            # parseUnifiedHunks 纯函数解析 hunk / 双行号
     │   ├── conflict.ts        # M4-B 纯函数 extractEditGroups + analyzeConflictOverlap（包络扫描线+预算降级）
     │   ├── viewport.ts        # 相机/屏幕世界坐标换算、可见候选区间、视口裁剪
-    │   └── benchmark.ts       # 确定性 10 万模拟星轨数据生成器
+    │   └── benchmark.ts       # 确定性 10 万/15 万模拟数据生成器（仅供 scripts/bench-layout.mjs 性能基准使用，应用界面已移除压测入口）
     ├── workers/
     │   └── conflict.worker.ts # M4-B 行级归因 Web Worker（store 带 8s 超时与取消降级）
     ├── render/
@@ -168,7 +168,7 @@ E:\commitorbit\
 | `get_worktree_diff` | `{ path, scope }` | `Promise<DiffResult>` | `scope: 'all' \| 'unstaged' \| 'staged'`（分别对应 diff HEAD、diff、diff --cached） |
 | `get_stash_diff` | `{ path, sha }` | `Promise<DiffResult>` | `sha` 传真实 stash commit OID（或 `stash@{0}`），对第一父 diff |
 | `preview_merge` | `{ path, target, source }` | `Promise<MergePreview>` | 把 source 合入 target 的内存演练（不取反！target=ours/合入目标）；返回 `{ clean, alreadyUpToDate, conflictCount, conflictFiles(前200), truncated, sourceSha, targetSha, mergeBase }`（`truncated=true` 表示超 4MiB 截断，`clean` 强制 false） |
-| `stop_repository_watch` | `{}` | `Promise<void>` | 停止并清空当前 Rust 监听器（切回压测模式时调用） |
+| `stop_repository_watch` | `{}` | `Promise<void>` | 停止并清空当前 Rust 监听器（切换/关闭仓库前调用） |
 | `create_branch` | `{ path, name, startPoint?, checkout }` | `Promise<RepoInfo>` | `git branch` / `git switch -c`；`startPoint` 解析为 commit SHA；错误为结构化 `OpsError`（含 `WORKTREE_DIRTY_CONFLICT`） |
 | `switch_branch` | `{ path, name, detach? }` | `Promise<RepoInfo>` | 本地分支 `git switch`；`detach=true` 走 `git switch --detach <commitSha>` |
 | `create_tag` | `{ path, name, targetSha, message? }` | `Promise<RepoInfo>` | 有 message 用 `git tag -a -m` 附注标签，否则轻量标签 |
@@ -235,7 +235,8 @@ E:\commitorbit\
 3. **`open_repository` 返回值是数组**：Rust 返回 `Result<(RepoInfo, GraphPage), String>`，经 IPC 序列化为 `[info, page]`。前端 `openLocalRepository` 已做兼容，新写调用别当对象解构。
 4. **`tauri.conf.json` 的 `identifier` 不要以 `.app` 结尾**（如 `com.commitorbit.app` 会触发 macOS bundle 扩展名冲突警告，已改为 `com.commitorbit.desktop`）。
 5. **测试仓库提交数假设**：`E:\IDEA\codehub` 本地仓库目前只有 **14 个提交**（不是几百个），`E:\commitorbit` 也只有几个提交。写分页测试断言不要硬编码 `commits.len() == 120` 之类大于实际总量的值（`graph.rs` 测试里已按动态 `page_size` 处理）。
-6. **纯浏览器预览限制**：直接 `npm run dev` 在普通 Chrome 里打开时 `isTauriRuntime()` 为 false，压测模式能跑，但「打开本地仓库」会提示无法调用 Rust 接口——这是设计使然，测真实仓库请用 `npm run tauri dev` 或打包后的 EXE。
+6. **纯浏览器预览限制**：直接 `npm run dev` 在普通 Chrome 里打开时 `isTauriRuntime()` 为 false，「打开本地仓库」会提示无法调用 Rust 接口（界面已移除模拟压测入口）——这是设计使然，测真实仓库请用 `npm run tauri dev` 或打包后的 EXE。
+   - **本机 `npm run tauri dev` 黑屏坑点（2026-12-31 实测）**：默认环境下 WebView2 渲染进程启动即退出（`EBWebView/Breadcrumbs` 记录 `StartNav1 → FinishNav1 ERR_ABORTED → RenderProcessGone`，伴随 `Memory Pressure: Critical`，此时本机 16GB 内存仅剩约 3GB 可用），页面停在空 `about:blank` 只剩窗口背景色 `#0a0b0d`。在启动命令前加 `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--no-sandbox"`（PowerShell：`$env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--no-sandbox"; npm run tauri dev`；Bash：`WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--no-sandbox" npm run tauri dev`）后渲染进程存活、`PageLoad` 正常，无需改项目配置（仅本地开发调试用，勿写进生产打包配置）。
 7. **PowerShell 5.1 语法与编码**：
    - 不支持 `&&` 连接命令，用 `;` 分隔并检查 `$LASTEXITCODE`；Bash 工具（Git Bash）则正常支持 `&&`。
    - PowerShell `>` / `Set-Content` 默认可能写 UTF-16 或 GBK，写代码文件一律用 AI 的 Write/Edit 工具，不要用 shell 重定向写源码。
@@ -254,7 +255,7 @@ E:\commitorbit\
     - **不要擅自加 `--no-verify` 跳过用户 hooks**：若 pre-commit / pre-checkout hook 失败，读取 stderr 用可读中文提示展示原文，让用户知情。若遇到 GPG 签名 pinentry 弹窗风险，可在报错后提示而非静默改用户全局 git config。
     - **防参数注入**：所有分支名/tag 名/sha 先校验；rev 类参数禁止 `-` 开头（复用/扩展 `git_cli.rs` 的 `validate_rev`）；分支名合法性先跑 `git check-ref-format --branch <name>`（注意该命令本身也要防名字以 `-` 开头，先自行拦截 `-` 前缀）；文件路径参数一律放在 `--` 之后。
     - **`.git/index.lock` 竞争**：本工具写操作与外部终端 git 并发时会撞锁，捕获 `Unable to create ... index.lock: File exists` 时返回友好提示「另一个 Git 进程正在操作该仓库，请稍后重试」，**不要自动删 `.lock` 文件**（可能删坏正在运行的 git 进程状态）。
-    - **写后刷新**：写命令成功后前端可直接主动调一次 `refresh_repository`（不必干等 350ms 防抖的 `repo-changed`），也可由后端写命令成功后主动 `app.emit("repo-changed", ...)`；切回压测模式或未打开仓库时禁止执行写命令（后端必须校验会话存在）。
+    - **写后刷新**：写命令成功后前端可直接主动调一次 `refresh_repository`（不必干等 350ms 防抖的 `repo-changed`），也可由后端写命令成功后主动 `app.emit("repo-changed", ...)`；未打开本地真实仓库时禁止执行写命令（后端必须校验会话存在）。
 11. **M3 写操作/Undo/来源定位实测坑点（后续做 M4 或扩展写命令前必读）**：
     - **附注标签 ref OID ≠ commit OID**：`git tag -a` 后 `refs/tags/<name>` 指向 tag 对象，`update-ref -d` 的 CAS 期望值必须用 `git rev-parse refs/tags/<name>` 取原始 ref OID，不能用 commit sha。
     - **超时与管道防死锁**：`run_git_ops`（ops.rs）用两条线程持续排空 stdout/stderr（超出存储上限后仍读到 EOF 但不存），主循环 `child.try_wait()` 每 25ms 轮询超时再 `kill`；不要改成主线程阻塞 `read_to_end` 后无法触发超时，也不要提前停读导致子进程写满管道卡死。

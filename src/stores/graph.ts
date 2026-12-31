@@ -30,7 +30,6 @@ import {
   isVirtualSha,
   orderCommitsTopologically
 } from '../core/refresh'
-import { generateBenchmark } from '../core/benchmark'
 import {
   analyzeDivergence,
   compareCommits,
@@ -70,7 +69,7 @@ function sameRepoPath(a: string, b: string): boolean {
 }
 
 export const useGraphStore = defineStore('graph', () => {
-  const mode = ref<'benchmark' | 'local'>('benchmark')
+  const mode = ref<'local'>('local')
   const loading = ref(false)
   const loadingMore = ref(false)
   const errorMsg = ref('')
@@ -436,7 +435,6 @@ export const useGraphStore = defineStore('graph', () => {
   }
 
   function syncLinks() {
-    if (mode.value === 'benchmark') return
     const out: RelationLink[] = []
     const mergePairs = new Set<string>()
     for (const p of precheckResults.value) {
@@ -626,64 +624,6 @@ export const useGraphStore = defineStore('graph', () => {
     void loadCompareDiff()
   }
 
-  function loadBenchmark(count = 100000, keepExisting = false) {
-    loading.value = true
-    errorMsg.value = ''
-    try {
-      if (!keepExisting || mode.value !== 'benchmark') {
-        stopListening()
-        worktree.value = null
-        precheckResults.value = []
-        activeDiff.value = null
-        compareDiff.value = null
-        autoSyncCount.value = 0
-        lastSyncText.value = ''
-        opsNotice.value = ''
-        opsError.value = ''
-        undoStack.value = []
-        clearConflictHighlight()
-        clearDivergenceHighlight()
-        closeFileConflictAttribution()
-      }
-      const t0 = performance.now()
-      const ds = generateBenchmark(count)
-      const t1 = performance.now()
-      if (keepExisting && layout.value && mode.value === 'benchmark' && commits.value.length > 0) {
-        const oldLen = commits.value.length
-        const slice = ds.commits.slice(oldLen)
-        commits.value = [...commits.value, ...slice]
-        for (const c of slice) commitMap.set(c.sha, c)
-        appendLayout(layout.value, slice, ds.refs, 'main')
-        computeMainChain(layout.value, commitMap, 'main', ds.refs)
-        totalLoaded.value = commits.value.length
-        metrics.value.dataMs = Math.round((t1 - t0) * 10) / 10
-        metrics.value.layoutMs = Math.round((performance.now() - t1) * 10) / 10
-        links.value = ds.links
-        refs.value = ds.refs
-        bump()
-      } else {
-        mode.value = 'benchmark'
-        commits.value = markRaw(ds.commits)
-        commitMap.clear()
-        for (const c of ds.commits) commitMap.set(c.sha, c)
-        refs.value = ds.refs
-        defaultBranch.value = ds.defaultBranch
-        links.value = ds.links
-        repoInfo.value = null
-        hasMore.value = false
-        nextCursor.value = null
-        selectedShas.value = []
-        offsets.clear()
-        rebuildLayout(ds.commits, ds.refs, ds.defaultBranch, false)
-        metrics.value.dataMs = Math.round((t1 - t0) * 10) / 10
-        totalLoaded.value = ds.commits.length
-        resetToken.value++
-      }
-    } finally {
-      loading.value = false
-    }
-  }
-
   async function openRepo(path: string) {
     if (!isTauriRuntime()) {
       errorMsg.value = '当前在纯浏览器预览中，无法调用本地 Rust 接口；请用 npm run tauri dev 启动桌面版以打开本地仓库。'
@@ -742,6 +682,7 @@ export const useGraphStore = defineStore('graph', () => {
 
       syncLinks()
       resetToken.value++
+      try { localStorage.setItem('commitorbit.lastRepoPath', info.path) } catch { /* 隐私模式忽略 */ }
       startListening()
       void refreshUndoStack()
     } catch (e) {
@@ -1148,7 +1089,7 @@ export const useGraphStore = defineStore('graph', () => {
     successText: (info: RepoInfo) => string
   ): Promise<RepoInfo | null> {
     if (mode.value !== 'local' || !repoInfo.value) {
-      opsError.value = '写操作仅在已打开的本地真实仓库中可用（压测模式下已禁用）。'
+      opsError.value = '写操作仅在已打开的本地真实仓库中可用（当前未打开仓库）。'
       return null
     }
     if (opsBusy.value) return null
@@ -1334,11 +1275,6 @@ export const useGraphStore = defineStore('graph', () => {
 
   onScopeDispose(() => terminateConflictWorker())
 
-  // 首帧之后再生成默认 10 万压测星轨，避免同步生成占用首屏前约 80ms JS 时间
-  setTimeout(() => {
-    if (!layout.value && mode.value === 'benchmark') loadBenchmark(100000)
-  }, 0)
-
   return {
     mode, loading, loadingMore, errorMsg,
     commits, commitMap, refs, defaultBranch, links, layout, offsets,
@@ -1354,7 +1290,7 @@ export const useGraphStore = defineStore('graph', () => {
     conflictHighlightSummary, firstLoadedHighlightSha,
     divergence, divergenceLoading, divergenceError, divergenceASet, divergenceBSet,
     fileConflictSides, fileConflictAnalysis, fileConflictLoading, fileConflictError, fileConflictKey, fileConflictSeqToken,
-    loadBenchmark, openRepo, loadMoreLocal, toggleSelect, selectSingle, clearSelection,
+    openRepo, loadMoreLocal, toggleSelect, selectSingle, clearSelection,
     switchOrientation, bump, takePendingShift,
     performRefresh, toggleLiveWatch, stopListening,
     setWorktreeScope, setCompareThreeDot, refreshSelectionDiffs,

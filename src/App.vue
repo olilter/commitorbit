@@ -14,17 +14,6 @@
       </div>
 
       <div class="toolbar">
-        <div class="seg-group">
-          <button class="tb-btn primary" :class="{ active: store.mode === 'benchmark' && store.totalLoaded === 100000 }" @click="runBenchmark">
-            10 万星轨压测
-          </button>
-          <button class="tb-btn" :disabled="store.loading" title="验证增量布局稳定性（老节点零位移）" @click="appendBenchmark">
-            +5 万增量
-          </button>
-        </div>
-
-        <div class="sep"></div>
-
         <div class="repo-box">
           <input
             v-model="repoPath"
@@ -38,7 +27,7 @@
           </button>
         </div>
 
-        <template v-if="store.mode === 'local'">
+        <template v-if="store.repoInfo">
           <div class="sep"></div>
           <button class="tb-btn" :class="{ accent: store.liveWatch }" @click="store.toggleLiveWatch()">
             {{ store.liveWatch ? '监听中 · 点击暂停' : '恢复监听' }}
@@ -95,16 +84,16 @@
     </header>
 
     <div class="subbar">
-      <span class="mode-badge" :class="store.mode">{{ store.mode === 'benchmark' ? '模拟星图' : '本地真实仓库' }}</span>
-      <span v-if="store.mode === 'local'" class="live-badge" :class="{ paused: !store.liveWatch }">
+      <span class="mode-badge local">{{ store.repoInfo ? '本地真实仓库' : '未打开仓库' }}</span>
+      <span v-if="store.repoInfo" class="live-badge" :class="{ paused: !store.liveWatch }">
         ● {{ store.liveWatch ? '.git 实时监听已开启' : '自动监听已暂停' }}
       </span>
-      <span v-if="store.lastSyncText && store.mode === 'local'" class="sub-item accent">{{ store.lastSyncText }}</span>
-      <span v-if="store.opsNotice && store.mode === 'local'" class="sub-item accent ops-notice">{{ store.opsNotice }}</span>
+      <span v-if="store.lastSyncText && store.repoInfo" class="sub-item accent">{{ store.lastSyncText }}</span>
+      <span v-if="store.opsNotice && store.repoInfo" class="sub-item accent ops-notice">{{ store.opsNotice }}</span>
       <span v-if="store.repoInfo" class="mono sub-item path-ellipsis" :title="store.repoInfo.path">{{ store.repoInfo.path }}</span>
       <span class="sub-item">分支/标签：{{ store.refs.length }}</span>
       <span class="sub-item">已加载：<b>{{ store.totalLoaded.toLocaleString() }}</b></span>
-      <span v-if="store.mode === 'local'" class="sub-item">HEAD：{{ store.repoInfo?.headBranch || 'detached' }}</span>
+      <span v-if="store.repoInfo" class="sub-item">HEAD：{{ store.repoInfo?.headBranch || 'detached' }}</span>
       <div class="spacer"></div>
       <span class="sub-item muted">滚轮缩放 · 空白拖动平移 · 拖节点自由排布 · 单击看行级 Diff · Shift/连点双选对比</span>
     </div>
@@ -149,7 +138,7 @@
 
           <!-- M2-D 分支合并预检 -->
           <div class="sec-head">三方合并冲突预检（内存演练，不改工作区）</div>
-          <div v-if="store.mode === 'local'" class="pre-form">
+          <div v-if="store.repoInfo" class="pre-form">
             <div class="pre-field">
               <span class="pre-label">目标分支（合入到这里）</span>
               <select v-model="store.mergeTargetBranch" class="pre-select mono">
@@ -252,7 +241,7 @@
             <template v-else>
               <div class="msg-box">{{ selectedLocal?.subject || '提交详情' }}</div>
               <div class="meta-line">{{ selectedLocal?.author }} · {{ selectedLocal ? formatTime(selectedLocal.time) : '' }}</div>
-              <div v-if="store.mode !== 'local'" class="muted-box" style="margin-top:10px">模拟压测数据无磁盘对象库；打开本地真实仓库后可查看完整行级 Diff。</div>
+              <div v-if="!store.repoInfo" class="muted-box" style="margin-top:10px">打开本地真实仓库后可查看完整行级 Diff。</div>
             </template>
 
             <div v-if="store.mode === 'local'" class="pre-actions" style="margin-top:10px">
@@ -317,7 +306,11 @@ import { isTauriRuntime } from './services/git'
 
 const store = useGraphStore()
 const graphRef = ref<InstanceType<typeof CommitGraph> | null>(null)
-const repoPath = ref('')
+const LAST_REPO_STORAGE_KEY = 'commitorbit.lastRepoPath'
+function readLastRepoPath(): string {
+  try { return localStorage.getItem(LAST_REPO_STORAGE_KEY) || '' } catch { return '' }
+}
+const repoPath = ref(readLastRepoPath())
 const widePanel = ref(false)
 const branchPanelOpen = ref(false)
 const branchWrapRef = ref<HTMLDivElement | null>(null)
@@ -347,7 +340,13 @@ function onDocPointerDown(e: PointerEvent) {
   }
 }
 
-onMounted(() => document.addEventListener('pointerdown', onDocPointerDown))
+onMounted(() => {
+  document.addEventListener('pointerdown', onDocPointerDown)
+  // 去掉默认模拟压测后，启动时自动恢复上次打开的本地真实仓库
+  if (!store.repoInfo && repoPath.value && isTauriRuntime()) {
+    void store.openRepo(repoPath.value)
+  }
+})
 onBeforeUnmount(() => document.removeEventListener('pointerdown', onDocPointerDown))
 
 const branchRefsAll = computed(() => store.refs.filter(r => r.kind === 'branch'))
@@ -374,19 +373,6 @@ const selectedBadgeText = computed(() => {
   if (store.virtualSelectedKind === 'stash') return store.selectedStashInfo?.selector || 'stash'
   return store.selectedShas[0]?.slice(0, 7) || ''
 })
-
-function runBenchmark() {
-  store.loadBenchmark(100000)
-}
-
-function appendBenchmark() {
-  const base = store.mode === 'benchmark' ? store.totalLoaded : 100000
-  if (store.mode !== 'benchmark') {
-    store.loadBenchmark(150000)
-    return
-  }
-  store.loadBenchmark(base + 50000, true)
-}
 
 function toggleOrientation() {
   store.switchOrientation(store.orientation === 'orbit' ? 'compact' : 'orbit')
@@ -514,7 +500,6 @@ function formatTime(sec: number) {
 
 .subbar { display: flex; align-items: center; gap: 12px; padding: 6px 16px; font-size: 12px; color: #94a3b8; border-bottom: 1px solid #191d26; background: #0c0e13; white-space: nowrap; overflow: hidden; }
 .mode-badge { padding: 2px 8px; border-radius: 4px; font-size: 11px; font-weight: 600; flex-shrink: 0; }
-.mode-badge.benchmark { background: rgba(43, 184, 168, 0.12); color: #5eead4; }
 .mode-badge.local { background: rgba(107, 143, 214, 0.16); color: #93b4f5; }
 .live-badge { font-size: 11px; color: #34d399; background: rgba(52, 211, 153, 0.09); border: 1px solid rgba(52, 211, 153, 0.25); border-radius: 4px; padding: 1px 7px; flex-shrink: 0; }
 .live-badge.paused { color: #94a3b8; background: rgba(148, 163, 184, 0.08); border-color: #2a3140; }

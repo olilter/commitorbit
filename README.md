@@ -47,7 +47,7 @@ cd E:\commitorbit
 npm install
 npm run tauri dev
 ```
-启动后窗口默认展示 **10 万节点模拟星轨压测**。输入本地 Git 仓库路径（如 `E:\IDEA\codehub`）点击「打开仓库」即可查看真实提交星轨、行级 Diff 与合并冲突预检；在终端对该仓库执行 `git commit` 等操作，星轨会自动生长。
+启动后自动恢复上次打开的本地 Git 仓库（首次启动为空画布提示，不再默认加载模拟压测数据）。输入本地 Git 仓库路径（如 `E:\IDEA\codehub`）点击「打开仓库」即可查看真实提交星轨、行级 Diff 与合并冲突预检；在终端对该仓库执行 `git commit` 等操作，星轨会自动生长。
 
 ### 打包免服务器单文件 EXE（内嵌前端 dist，不依赖 Vite 运行）
 ```powershell

@@ -17,6 +17,11 @@
       <span v-if="store.metrics.layoutMs" class="hud-accent">布局 {{ store.metrics.layoutMs }}ms</span>
     </div>
 
+    <div v-if="!store.repoInfo && !store.loading" class="cg-empty-hint">
+      <div class="cg-empty-title">尚未打开本地仓库</div>
+      <div class="cg-empty-sub">在上方输入 Git 仓库路径并点击「打开仓库」（或「浏览…」选择目录）即可查看真实提交星轨</div>
+    </div>
+
     <!-- 自动翻页 / 加载按钮 -->
     <div v-if="store.hasMore || store.loadingMore" class="cg-more">
       <button class="pill-btn" :disabled="store.loadingMore" @click="store.loadMoreLocal()">
@@ -171,6 +176,17 @@ onBeforeUnmount(() => {
 .hud-sep { color: #3a4356; }
 .hud-accent { color: #5eead4; }
 .dot { width: 7px; height: 7px; border-radius: 50%; display: inline-block; }
+.cg-empty-hint {
+  position: absolute;
+  top: 42%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  text-align: center;
+  pointer-events: none;
+  user-select: none;
+}
+.cg-empty-title { font-size: 15px; font-weight: 600; color: #cbd5e1; margin-bottom: 8px; }
+.cg-empty-sub { font-size: 12px; color: #7d889b; }
 .cg-more {
   position: absolute;
   top: 14px;
