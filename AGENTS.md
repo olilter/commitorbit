@@ -39,7 +39,7 @@
 - **Cargo 镜像已配好**：`C:\Users\25234\.cargo\config.toml` 配置了 `rsproxy.cn` 稀疏索引（官方源直连只有 ~10KB/s，**不要删掉镜像配置或改回官方源**）。
 - **C++ 构建工具**：MSVC 已安装在 `D:\vs`（Tauri 链接正常）；Windows 11 自带 WebView2 运行时。
 - **核心依赖版本**（锁在 `Cargo.toml` / `package.json`）：
-  - 前端：Vue 3.5 + TypeScript 5.7 + Vite 6 + Pinia 2 + `@tauri-apps/api` 2 + `@tauri-apps/plugin-dialog` 2。**刻意不装 Element Plus / Tailwind**（当前生产包 gzip 后 JS 约 72.6KB，保持轻量）。
+  - 前端：Vue 3.5 + TypeScript 5.7 + Vite 6 + Pinia 2 + `@tauri-apps/api` 2 + `@tauri-apps/plugin-dialog` 2。**刻意不装 Element Plus / Tailwind**（当前生产包 gzip 后 JS 约 71.1KB，保持轻量）。
   - Rust：Tauri 2、`tauri-plugin-dialog` 2、`gix` **0.91.0**（默认 features）、`notify` **6.1.1**、`serde` / `serde_json`；dev-dependencies 里 `tauri` 开启了 `test` feature 用于 mock IPC 测试（不进生产二进制）。**仍未引入 `git2`**（Diff 与预检走 `git` CLI 子进程，更轻且兼容用户 git 配置）。
 
 ---
@@ -64,7 +64,7 @@ npm run build
 # 10 万布局耗时（带性能回归阈值）/ 严格拓扑 / 追加 5 万老节点零位移验证（纯 Node，不需 Rust）
 npm run test:layout
 
-# M2 前插合并拓扑 / 虚拟节点 / 镜头补偿零位移 / laneHints / Diff hunk 解析（纯 Node）
+# M2 前插合并拓扑 / 虚拟节点 / 镜头补偿零位移 / laneHints / 横向星轨取景与 resize 相机锚定 / Diff hunk 解析（纯 Node）
 npm run test:m2
 
 # M4-B 冲突行号区间重叠纯函数测试（含 20 万行栈安全、密集交错性能护栏与降级预算，共 11 用例）
@@ -79,8 +79,8 @@ $env:Path = "$env:USERPROFILE\.cargo\bin;$env:Path"; cd src-tauri; cargo test --
 
 **修改完成后的最低验收标准**：
 1. `npm run build` 通过（内含 `vue-tsc --noEmit`）。
-2. `npm run test:layout`、`npm run test:m2`、`npm run test:m4`、`npm run test:regression` 通过（加固后实测：10 万布局约 200~230ms，拓扑违例 0，追加 5 万老节点位移 0；`bench-layout.mjs` 设有 2000ms / 3000ms 防退化阈值；gzip 后 JS 约 70.91 kB（移除内置压测入口后实测，以 `npm run build` 为准），Worker 分包约 11.21 kB）。
-3. 涉及 Rust 改动时：`cargo test --lib` 通过（四轮 R4 复审收尾后共 **25 项测试**，全部在 `std::env::temp_dir()` 自建仓，不依赖 `E:\IDEA\codehub` 等固定路径；cargo 同时只能跑一个，共用 `target` 目录锁，不要并发跑多个 cargo 命令）。`rustfmt`/`clippy` 组件已补装，`cargo clippy --all-targets -- -D warnings` 已 0 警告通过；存量历史代码尚未全仓 `cargo fmt`（避免无关格式化重排污染 diff）。
+2. `npm run test:layout`、`npm run test:m2`、`npm run test:m4`、`npm run test:regression` 通过（加固后实测：10 万布局约 200~230ms，拓扑违例 0，追加 5 万老节点位移 0；`bench-layout.mjs` 设有 2000ms / 3000ms 防退化阈值；gzip 后 JS 约 71.11 kB（第六轮 R6-1 取景/锚定修复后实测，以 `npm run build` 为准），Worker 分包约 11.21 kB）。
+3. 涉及 Rust 改动时：`cargo test --lib` 通过（第六轮 R6 复审修复后共 **28 项测试**，全部在 `std::env::temp_dir()` 自建仓或纯函数断言，不依赖 `E:\IDEA\codehub` 等固定路径；新增 `window_fit.rs` 3 项工作区窗口适配测试；cargo 同时只能跑一个，共用 `target` 目录锁，不要并发跑多个 cargo 命令）。`rustfmt`/`clippy` 组件已补装，`cargo clippy --all-targets -- -D warnings` 已 0 警告通过；存量历史代码尚未全仓 `cargo fmt`（避免无关格式化重排污染 diff）。
 
 ---
 
@@ -126,6 +126,7 @@ E:\commitorbit\
 │       ├── ops.rs             # M3 写操作（branch/tag/switch）、Undo CAS 栈、find_conflict_commits 与安全子进程执行器
 │       ├── attribution.rs     # M4 只读归因：analyze_divergence（M4-A）、get_file_conflict_sides（M4-B）
 │       ├── watcher.rs         # notify .git 监听、防抖与 repo-changed 事件、stop_repository_watch
+│       ├── window_fit.rs      # 启动时按显示器工作区（work area）校正主窗口尺寸/位置（R6-2）
 │       └── ipc_tests.rs       # #[cfg(test)] Tauri mock runtime 的 IPC + 监听事件 + M3/M4 端到端测试
 └── src/
     ├── main.ts / App.vue / styles.css / env.d.ts
@@ -236,7 +237,8 @@ E:\commitorbit\
 4. **`tauri.conf.json` 的 `identifier` 不要以 `.app` 结尾**（如 `com.commitorbit.app` 会触发 macOS bundle 扩展名冲突警告，已改为 `com.commitorbit.desktop`）。
 5. **测试仓库提交数假设**：`E:\IDEA\codehub` 本地仓库目前只有 **14 个提交**（不是几百个），`E:\commitorbit` 也只有几个提交。写分页测试断言不要硬编码 `commits.len() == 120` 之类大于实际总量的值（`graph.rs` 测试里已按动态 `page_size` 处理）。
 6. **纯浏览器预览限制**：直接 `npm run dev` 在普通 Chrome 里打开时 `isTauriRuntime()` 为 false，「打开本地仓库」会提示无法调用 Rust 接口（界面已移除模拟压测入口）——这是设计使然，测真实仓库请用 `npm run tauri dev` 或打包后的 EXE。
-   - **本机 WebView2 黑屏坑点（2026-12-31 实测）**：部分 Windows 环境（安全策略/防护软件拦截渲染沙箱）下，WebView2 默认沙箱模式渲染进程启动即退出（`EBWebView/Breadcrumbs` 记录 `StartNav1 → FinishNav1 ERR_ABORTED → RenderProcessGone`，伴随 `Memory Pressure: Critical`，全新用户数据目录亦如此），页面停在空 `about:blank` 只剩窗口背景色 `#0a0b0d`（`tauri dev` 与直接双击 EXE 都会触发）。项目已在 `src-tauri/src/main.rs` 启动时（WebView2 初始化前）对当前进程默认注入 `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--no-sandbox"`（仅影响 CommitOrbit 自身渲染进程，外部已设置该环境变量时不覆盖），因此开发模式与 Release EXE 均可直接启动；不要在其他机器无故删除此保护，除非确认目标环境默认沙箱正常。
+   - **本机 WebView2 黑屏坑点（2026-12-31 实测）**：部分 Windows 环境（安全策略/防护软件拦截渲染沙箱）下，WebView2 默认沙箱模式渲染进程启动即退出（`EBWebView/Breadcrumbs` 记录 `StartNav1 → FinishNav1 ERR_ABORTED → RenderProcessGone`，伴随 `Memory Pressure: Critical`，全新用户数据目录亦如此），页面停在空 `about:blank` 只剩窗口背景色 `#0a0b0d`（`tauri dev` 与直接双击 EXE 都会触发）。项目已在 `src-tauri/src/main.rs` 启动时（WebView2 初始化前）对当前进程默认注入 `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--no-sandbox"`（仅影响 CommitOrbit 自身渲染进程），因此开发模式与 Release EXE 均可直接启动；不要在其他机器无故删除此保护，除非确认目标环境默认沙箱正常。
+     - **`--no-sandbox` 属于安全取舍（R6-3，需知情）**：等价于对本应用全程关闭 Chromium 渲染沙箱；因只加载本地内嵌 `dist` + 严格 CSP + 无远程内容，风险有限。恢复沙箱的方法：启动前把 `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS` 设为任意其他值覆盖默认值，或设为**空字符串**（`main.rs` 只判断该变量是否存在 `is_none()`，空值同样阻止注入）；README「Windows WebView2 启动说明」已同步写明。长期若改造，应先正常启动，检测首帧无渲染/`RenderProcessGone` 后再提示或降级，而不是默认关闭沙箱。
 7. **PowerShell 5.1 语法与编码**：
    - 不支持 `&&` 连接命令，用 `;` 分隔并检查 `$LASTEXITCODE`；Bash 工具（Git Bash）则正常支持 `&&`。
    - PowerShell `>` / `Set-Content` 默认可能写 UTF-16 或 GBK，写代码文件一律用 AI 的 Write/Edit 工具，不要用 shell 重定向写源码。
@@ -274,6 +276,10 @@ E:\commitorbit\
     - **Undo `switch` 校验外部 HEAD 漂移**：`UndoEntry` 记录 `expectedHeadRef`/`expectedHeadOid`，回退前比对当前 HEAD，不符返回 `HEAD_DRIFTED` 且保留栈顶。
     - **store 异步序号与游标**：`refreshSelectionDiffs` 入口统一递增 `diffSeq`/`compareSeq` 并作为 `token` 传给所有分支（含早退清理分支），异步写回前校验 `token` 仍最新；`clearSelection` 在递增序号的同时显式复位 `activeDiffLoading`/`compareDiffLoading`（否则旧请求 finally 因 token 失效跳过复位导致永久 loading）。**游标/重建路径严格按 `addedIsPrefix` 分流（R4-1）**：仅当 `!res.addedTruncated && res.addedIsPrefix === true` 时允许增量前插 `[...freshAdded, ...realOld]` 并将游标偏移 `freshAdded.length`（后端保证 `added` 占满新 order 前缀，不会跳过交错旧提交；不清空 `commitMap` 故不丢已加载旧集、不挤出最旧提交、选区保留）；**其余有新增分支**（`res.addedTruncated || res.addedIsPrefix !== true`，含 `addedIsPrefix` 缺失的兜底）一律禁止游标偏移，必须直接用 `res.headPage.commits` 重灌 `commitMap` 并采用 `headPage.nextCursor/hasMore` 做一致切片替换（防 NEW-1 丢新提交、NEW-4 交错丢旧提交）。此外 R4-2：刷新分支仅当选区被挤出变化或选中 `WORKTREE_SHA` 时才调用 `refreshSelectionDiffs()`，禁止因 `addedTotal > 0` 无条件重取普通提交 Diff（防加载闪烁）。`loadMoreLocal` 遇到整页已存在（重复空页）继续向后拉（上限 8 页）；若新页父已在已加载布局中（`parentAlreadyLoaded`），先经 `orderCommitsTopologically`（`src/core/refresh.ts` 稳定 Kahn 拓扑排序）把新提交排到已加载父节点之前，再 `rebuildLocalPreserving` 保持拓扑。
     - **行级归因 Worker 与计数器**：`analyzeConflictOverlap` 禁止用 `Math.min(...arr)` 展开大数组，内部受行数/组数/`maxWorkSteps` 预算护栏保护，超限返回 `degraded: true`。store 中 Worker 消息 id 用独立 `fcWorkerMsgSeq`（**不要与归因请求 `fcReqSeq` 混用**）；`terminateConflictWorker` 必须调用 `fcWorkerCancel` resolve Promise，防 Promise 悬挂。
+14. **R6 复审修复契约（相机取景 / 窗口适配 / no-sandbox 文档）**：
+    - **横向星轨顶部留白不可回退**：orbit 下 lane 0 的世界 `y=0` 就是主链，`GraphRenderer.resetView()` 必须走 `viewport.ts` 的 `orbitDefaultCamera(view)`（`cam.y = (view.height*0.5 - ORBIT_TOP_PAD)/scale`，`ORBIT_TOP_PAD = 72` 覆盖节点半径 + 上方两行标签），否则线性仓库打开时主链贴画布顶边被切半。
+    - **`resize()` 必须锚定相机**：视口尺寸变化（最大化/还原/拖动窗口）时用 `anchorCameraOnResize(cam, prevView, nextView)` 以画布左上角为锚重算 `cam.x/cam.y`，保持图上每个点的屏幕位置不变；否则 `view.height` 变化会让横向主链漂移出可视区。`scripts/test-m2.mjs` 的 `orbit-camera-framing` 块断言 `worldToScreen((0,0)).y ≥ 60`、lane 1 可见与 900→800 resize 后主链仍在 `[60, height-60]`。
+    - **窗口适配**：默认窗口 1440×860，且 `lib.rs` 的 `setup` 调用 `fit_main_window`（纯函数在 `window_fit.rs`，3 项单测）：仅在窗口外框超出显示器工作区时按「外框−内框」的标题栏/边框厚度换算内框尺寸并居中，未超出不打扰系统摆放。
 
 ---
 

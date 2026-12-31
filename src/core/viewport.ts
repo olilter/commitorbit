@@ -11,6 +11,34 @@ export interface ViewRect {
   height: number
 }
 
+/**
+ * 横向星轨 resetView 的顶部留白（屏幕像素）：覆盖节点圆半径、选中外环与节点上方的两行标签，
+ * 避免 lane 0（世界 y=0，主链）贴住画布顶边被裁掉一半。
+ */
+export const ORBIT_TOP_PAD = 72
+
+/** 横向星轨默认取景：最新提交（世界 x=0）位于视口 78% 处，主链（世界 y=0）距顶边 ORBIT_TOP_PAD */
+export function orbitDefaultCamera(view: ViewRect, scale = 1): Camera {
+  return {
+    x: -view.width * 0.28 / scale,
+    y: (view.height * 0.5 - ORBIT_TOP_PAD) / scale,
+    scale
+  }
+}
+
+/**
+ * 窗口尺寸变化时以画布左上角为锚重算相机（保持每个世界坐标点的屏幕位置不变）。
+ * 否则 view.height 变化会让整张图上下漂移，横向星轨主链可能重新贴顶或漂出可视区。
+ */
+export function anchorCameraOnResize(cam: Camera, prev: ViewRect, next: ViewRect): Camera {
+  const s = cam.scale || 1
+  return {
+    x: cam.x + (next.width - prev.width) / (2 * s),
+    y: cam.y + (next.height - prev.height) / (2 * s),
+    scale: cam.scale
+  }
+}
+
 export function worldToScreen(wx: number, wy: number, cam: Camera, view: ViewRect): [number, number] {
   return [(wx - cam.x) * cam.scale + view.width / 2, (wy - cam.y) * cam.scale + view.height / 2]
 }

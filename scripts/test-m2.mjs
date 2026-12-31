@@ -165,4 +165,42 @@ assert(hunks[1].lines[0].newLine === 12, '第二个 hunk 起始新行号')
   assert(bySha.size === chain.length, '线性链索引完整')
 }
 
-console.log(JSON.stringify({ ok: true, checks: 'strict-topology, virtual-nodes, zero-screen-shift, lane-hints, drag-offsets, linear-range, branch-switch-lanes, diff-hunks' }))
+// R6-1 横向星轨取景与窗口尺寸变化锚定：主链（世界 y=0）不得贴画布顶边被裁切，resize 后也不得漂移出可视区
+{
+  const {
+    ORBIT_TOP_PAD,
+    orbitDefaultCamera,
+    anchorCameraOnResize,
+    worldToScreen
+  } = await import('../src/core/viewport.ts')
+  const { ORBIT_SPACING } = await import('../src/core/layout.ts')
+  assert(ORBIT_TOP_PAD >= 60, `ORBIT_TOP_PAD 应覆盖节点半径与标签高度，实际 ${ORBIT_TOP_PAD}`)
+  for (const view of [{ width: 1200, height: 900 }, { width: 1600, height: 760 }, { width: 960, height: 640 }]) {
+    const cam = orbitDefaultCamera(view)
+    const [x0, y0] = worldToScreen(0, 0, cam, view)
+    assert(y0 >= 60, `orbit 主链贴顶被裁切: view=${JSON.stringify(view)} screenY=${y0}`)
+    assert(y0 < view.height - 60, `orbit 主链不应落出视口底部: view=${JSON.stringify(view)} screenY=${y0}`)
+    assert(Math.abs(y0 - ORBIT_TOP_PAD) < 1e-6, `orbit 主链应位于距顶边 ORBIT_TOP_PAD 处，实际 ${y0}`)
+    assert(Math.abs(x0 - view.width * 0.78) < 1e-6, `orbit 最新提交应位于视口 78% 处，实际 ${x0}`)
+    const [, yLane1] = worldToScreen(0, ORBIT_SPACING.laneGap, cam, view)
+    assert(yLane1 > y0 + 40 && yLane1 < view.height - 60, `orbit lane 1 应位于主链下方可视区内: lane1Y=${yLane1}`)
+  }
+  // 窗口高度 900→800、最大化（1440×860）等尺寸变化后主链屏幕 y 保持稳定且仍在 [60, height-60]
+  const v0 = { width: 1200, height: 900 }
+  const cam0 = orbitDefaultCamera(v0)
+  const y0Base = worldToScreen(0, 0, cam0, v0)[1]
+  for (const next of [{ width: 1200, height: 800 }, { width: 1440, height: 860 }, { width: 1000, height: 700 }]) {
+    const cam1 = anchorCameraOnResize(cam0, v0, next)
+    const [, y1] = worldToScreen(0, 0, cam1, next)
+    assert(y1 >= 60 && y1 <= next.height - 60, `窗口 ${JSON.stringify(v0)}→${JSON.stringify(next)} 后主链屏幕 y=${y1} 漂出可视区`)
+    assert(Math.abs(y1 - y0Base) < 1e-6, `resize 后主链应保持相对画布顶边偏移不变: ${y1} vs ${y0Base}`)
+  }
+  // 尺寸往返变化（最大化 → 还原）后相机应回到原位
+  const v1 = { width: 1200, height: 800 }
+  const camMax = anchorCameraOnResize(cam0, v0, v1)
+  const camBack = anchorCameraOnResize(camMax, v1, v0)
+  const [, yBack] = worldToScreen(0, 0, camBack, v0)
+  assert(Math.abs(yBack - y0Base) < 1e-6, `尺寸往返变化后相机应回到原位: ${yBack} vs ${y0Base}`)
+}
+
+console.log(JSON.stringify({ ok: true, checks: 'strict-topology, virtual-nodes, zero-screen-shift, lane-hints, drag-offsets, linear-range, branch-switch-lanes, orbit-camera-framing, diff-hunks' }))

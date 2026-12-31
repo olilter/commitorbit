@@ -3,15 +3,57 @@ mod git_cli;
 mod graph;
 mod ops;
 mod watcher;
+mod window_fit;
 
 #[cfg(test)]
 mod ipc_tests;
+
+use tauri::Manager;
+
+/// 启动时按当前显示器工作区校正主窗口：外框超出工作区时缩小并居中，避免窗口底部被任务栏遮挡。
+fn fit_main_window(app: &tauri::AppHandle) {
+    let Some(win) = app.get_webview_window("main") else {
+        return;
+    };
+    let monitor = win
+        .current_monitor()
+        .ok()
+        .flatten()
+        .or_else(|| win.primary_monitor().ok().flatten());
+    let Some(monitor) = monitor else {
+        return;
+    };
+    let (Ok(outer), Ok(inner)) = (win.outer_size(), win.inner_size()) else {
+        return;
+    };
+    let work = monitor.work_area();
+    let margin = (12.0 * monitor.scale_factor()).round() as u32;
+    let Some(fit) = window_fit::fit_outer_to_work_area(
+        (outer.width, outer.height),
+        (inner.width, inner.height),
+        window_fit::Rect {
+            x: work.position.x,
+            y: work.position.y,
+            width: work.size.width,
+            height: work.size.height,
+        },
+        margin,
+    ) else {
+        return;
+    };
+    let _ = win.set_size(tauri::PhysicalSize::new(fit.inner_size.0, fit.inner_size.1));
+    let _ = win.set_position(tauri::PhysicalPosition::new(fit.position.0, fit.position.1));
+}
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .manage(graph::AppState::default())
         .plugin(tauri_plugin_dialog::init())
+        .setup(|app| {
+            fit_main_window(app.handle());
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             graph::open_repository,
             graph::get_graph_page,

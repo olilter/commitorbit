@@ -1,5 +1,12 @@
 import { PALETTE, edgeGeometry, type LayoutNode, type LayoutState } from '../core/layout'
-import { visibleCandidateRange, worldToScreen, type Camera, type ViewRect } from '../core/viewport'
+import {
+  anchorCameraOnResize,
+  orbitDefaultCamera,
+  visibleCandidateRange,
+  worldToScreen,
+  type Camera,
+  type ViewRect
+} from '../core/viewport'
 import type { RelationLink } from '../core/types'
 
 export interface RendererCallbacks {
@@ -83,6 +90,7 @@ export class GraphRenderer {
 
   private cam: Camera = { x: 0, y: 0, scale: 1 }
   private view: ViewRect = { width: 1, height: 1 }
+  private hasMeasuredView = false
   private dpr = Math.min(window.devicePixelRatio || 1, 2)
 
   private rafId = 0
@@ -197,7 +205,17 @@ export class GraphRenderer {
 
   private resize() {
     const rect = this.stage.getBoundingClientRect()
-    this.view = { width: Math.max(1, rect.width), height: Math.max(1, rect.height) }
+    const nextView: ViewRect = { width: Math.max(1, rect.width), height: Math.max(1, rect.height) }
+    const changed = nextView.width !== this.view.width || nextView.height !== this.view.height
+    if (this.hasMeasuredView && changed && this.layout && this.layout.count > 0) {
+      // 以画布左上角为锚：窗口最大化/还原/拖动改变视口尺寸时保持图上每个点的屏幕位置不漂移
+      const anchored = anchorCameraOnResize(this.cam, this.view, nextView)
+      this.cam.x = anchored.x
+      this.cam.y = anchored.y
+      this.cb.onCameraChange?.(this.cam)
+    }
+    this.view = nextView
+    this.hasMeasuredView = true
     this.dpr = Math.min(window.devicePixelRatio || 1, 2)
     for (const c of [this.baseCanvas, this.topCanvas]) {
       c.width = Math.round(this.view.width * this.dpr)
@@ -312,12 +330,15 @@ export class GraphRenderer {
 
   resetView() {
     if (!this.layout || this.layout.count === 0) return
-    this.cam.scale = 1
     if (this.layout.orientation === 'orbit') {
-      // 让最新提交（index 0, bx=0）位于视口偏右位置，左侧留给历史时间流
-      this.cam.x = -this.view.width * 0.28 / this.cam.scale
-      this.cam.y = (this.view.height * 0.5) / this.cam.scale
+      // 最新提交（index 0, bx=0）位于视口偏右，左侧留给历史时间流；
+      // 主链（世界 y=0）顶部留白 ORBIT_TOP_PAD，避免节点与上方标签被画布顶边裁切
+      const c = orbitDefaultCamera(this.view, 1)
+      this.cam.x = c.x
+      this.cam.y = c.y
+      this.cam.scale = c.scale
     } else {
+      this.cam.scale = 1
       this.cam.x = -this.view.width * 0.36 / this.cam.scale
       this.cam.y = (this.view.height * 0.4) / this.cam.scale
     }

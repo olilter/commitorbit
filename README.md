@@ -41,6 +41,13 @@ Rust 核心
 - Rust stable（`x86_64-pc-windows-msvc`）+ Visual Studio C++ 生成工具
 - Windows WebView2 运行时（Win11 自带）
 
+### Windows WebView2 启动说明（`--no-sandbox` 回退）
+部分 Windows 机器的安全策略/防护软件会拦截 WebView2 的默认渲染沙箱，导致渲染进程启动即退出、窗口纯黑。因此 `src-tauri/src/main.rs` 在 Windows 上启动 Tauri 前，若当前进程环境中**不存在** `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS`，会为本应用（仅本进程的 WebView2，不影响系统其他程序）默认注入 `--no-sandbox`。
+该回退是「以渲染沙箱换可用性」的权衡：本应用只加载内嵌的本地 `dist` 资源、启用严格 CSP、无任何远程内容。若你的机器默认沙箱正常、希望恢复沙箱保护，只需在启动前把 `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS` 设为任意其他值覆盖默认值；设为**空字符串**同样会阻止注入（代码只判断该变量是否存在，不检查内容）。
+
+### 窗口尺寸与工作区适配
+默认窗口为 1440×860，并在 `src-tauri/src/lib.rs` 的 `setup` 中按当前显示器工作区（work area）校正：若窗口外框（含标题栏）超出工作区（例如 150% 缩放 + 任务栏遮挡的小屏），会等比缩小到工作区内并居中，避免底部 HUD/图例被任务栏盖住。
+
 ### 开发模式运行
 ```powershell
 cd E:\commitorbit
@@ -65,16 +72,17 @@ npm run exe:debug
 ### 运行自动化验证
 ```powershell
 npm run test:layout        # 10 万布局耗时（含宽松性能阈值护栏）/ 严格拓扑校验 / 追加 5 万老节点零位移
-npm run test:m2            # M2 前插合并严格拓扑 / 镜头补偿屏幕零位移 / 虚拟节点 / Diff hunk 解析
+npm run test:m2            # M2 前插合并严格拓扑 / 镜头补偿屏幕零位移 / 虚拟节点 / 横向星轨取景与 resize 相机锚定（R6-1）/ Diff hunk 解析
 npm run test:m4            # M4-B 行号区间重叠 / 20 万行大补丁栈安全 / 密集交错性能护栏 / 降级预算（11 项）
 npm run test:regression    # 真实打包 Pinia store + Mock IPC（8 组）：Diff 竞态、纯前缀增量游标/空页、截断刷新(>2000)、非前缀交错刷新(NEW-4)、clearSelection 复位 loading、兜底拓扑、5 万已加载前缀快路径(R4-1/2/3)、分支来回切换泳道稳定性
 npm run typecheck          # vue-tsc 类型检查
 npm run build              # 类型检查 + Vite 生产构建（含 conflict.worker 独立分包与 CSP 产物）
 cd src-tauri; $env:Path = "$env:USERPROFILE\.cargo\bin;$env:Path"; cargo test --lib
-# Rust 单测（共 25 项，全部在系统临时目录自建仓，不依赖本机固定路径）含：拓扑分页与游标越界保护、
+# Rust 单测（共 28 项，全部在系统临时目录自建仓，不依赖本机固定路径）含：拓扑分页与游标越界保护、
 # Diff 精确 numstat 与 "---" 内容行计数、详情 rename 分类与配置解耦（diff.renames=false 无 phantom DELETE）、三点对比 merge-base 退出码区分、
 # 刷新截断（>2000）与非截断交错（300 条历史分支）一致前缀 headPage（addedIsPrefix=false）、纯前缀 5 万已加载 addedIsPrefix=true 与 ≤2000 轻量 headPage、工作区超上限 capped 非零退出返回 truncated=true、merge-tree 超 4MiB 截断绝不判 clean、
-# M3 写操作/Undo CAS/外部 HEAD 漂移拒绝/特殊文件名 pathspec 字面化、M4 分叉归因，
+# M3 写操作/Undo CAS/外部 HEAD 漂移拒绝/特殊文件名 pathspec 字面化、M4 分叉归因、
+# 窗口工作区适配（window_fit：外框超出工作区时按标题栏厚度缩小并居中、未超出不打扰），
 # 以及基于 Tauri mock runtime 的完整 IPC 参数序列化 + 外部 git 提交触发 repo-changed 事件验证
 ```
 
@@ -111,10 +119,11 @@ cd src-tauri; $env:Path = "$env:USERPROFILE\.cargo\bin;$env:Path"; cargo test --
 - **Diff 精确统计与 Undo 安全**：hunk 内按首字符统计并另跑 `--numstat -z --no-ext-diff` 精确增删行；`rev-list` 加 `--literal-pathspecs`；`switch` Undo 校验外部终端 HEAD 漂移（不符返回 `HEAD_DRIFTED`）；子进程统一 `LC_ALL=C`、stdin null 与进程树清理。
 - **刷新与分页竞态（含第二/三/四轮复审 NEW-1/2/3/4 与 R4-1/2/3 收尾）**：所有早退分支统一递增 Diff 序号防过期回填，`clearSelection` 同步复位 `activeDiffLoading`/`compareDiffLoading` 防加载态永久卡死；全重复空页自动续拉、无变化刷新不整图重排；`added` 数组上限 2000，返回截断前真实数 `addedTotal` 与前缀判定 `addedIsPrefix`（未截断且 `added` 恰好占满新 order 前 `addedTotal` 条）：**`addedIsPrefix === true` 时走轻量增量快路径**（`headPage` 封顶 2000 条、前端增量前插并按 `freshAdded.length` 偏移游标，不清空 `commitMap`，5 万已加载也不挤出最旧提交、选区保留、载荷从 ~7.7MB 降至 ~0.3MB），**非前缀（`addedIsPrefix=false`，与未加载旧历史交错）或截断时**后端把 `headPage` 扩容为覆盖「已加载旧集+全部新增」的一致前缀切片，前端整体替换并采用其 `nextCursor/hasMore`，彻底消除交错丢新（NEW-1）或丢旧提交（NEW-4）且拓扑 0 违例；普通提交选区未变时刷新不重取 Diff（R4-2）；`loadMoreLocal` 父已加载兜底先经 `orderCommitsTopologically` 稳定拓扑排序再保位置重建；`historyRewritten` 保留已加载深度；`get_graph_page` 锁内只切片锁外解码并拒绝非法游标、防 `offset+limit` 溢出；linked worktree 定位公共 git dir 监听与 stash reflog；三点对比 `merge-base` 仅退出码 1 视为无共同祖先（128 等报真实错误），`commit_numstat_map` 显式 `-M` 与 `get_commit_detail` 显式 rewrite 选项均与用户 `diff.renames` 配置解耦（rename 分类一致、无 0/0 phantom DELETE），`WorktreeOverview.truncated` 在工作区状态超 4MiB 截断时正常返回（`code != 0 && !capped` 才报错）并于顶栏/详情提示。
 - **渲染与工程化**：Canvas 每帧 DPR 检测、HUD 统计活动帧总绘制耗时与空闲态、横向拖拽节点裁剪补画、布局 `laneIndex` 加速与 hint 占用检查；开启 Tauri CSP；Rust 测试全部自建仓去硬编码路径，新增 store 级竞态/分页回归测试与 Release EXE 脚本。
+- **第六轮复审修复（R6-1 / R6-2 / R6-3）**：横向星轨默认取景为主链（世界 y=0）保留 72px 顶部留白（`viewport.ts` 的 `ORBIT_TOP_PAD` / `orbitDefaultCamera`），打开线性仓库不再贴顶裁切；窗口尺寸变化时 `GraphRenderer.resize()` 以画布左上角为锚重算相机（`anchorCameraOnResize`），最大化/还原不再漂移；默认窗口高度改 860 并在启动时按显示器工作区自动缩小居中（`window_fit.rs`）；README/AGENTS 写明 WebView2 `--no-sandbox` 回退的缘由与覆盖方式。
 
 ## 路线图状态
 
 > **产品原则**：CommitOrbit 始终是**纯本地、零外部服务依赖的轻量单文件桌面工具**（双击 EXE 即用，不要求联网或运行其他服务）。
 > 原「对接 CodeHub 云端 API 拉取 PR」与「接入 Ollama 本地大模型解释冲突」方案已于 2026-12-31 **明确废弃**。「为什么会分叉 / 为什么会冲突」全部改由**确定性本地算法**回答。
 >
-> **截至 2026-12-31，规划中的 M1 → M2 → M3 → M4 四个里程碑已全部实现，并通过四轮代码审查加固**（`build` / `test:layout` / `test:m2` / `test:m4` 11 项 / `test:regression` 8 组 / `cargo test` 25 项全绿；第二轮复审 NEW-1/2/3 与 R-1/R-2/R-3、第三轮复审 NEW-4/NEW-5/NEW-6、第四轮复审 R4-1~R4-4 均已修复并补回归测试）。
+> **截至 2026-12-31，规划中的 M1 → M2 → M3 → M4 四个里程碑已全部实现，并通过六轮代码审查加固**（`build` / `test:layout` / `test:m2` / `test:m4` 11 项 / `test:regression` 8 组 / `cargo test` 28 项全绿；第二轮复审 NEW-1/2/3 与 R-1/R-2/R-3、第三轮复审 NEW-4/NEW-5/NEW-6、第四轮复审 R4-1~R4-4、第六轮复审 R6-1~R6-3 均已修复并补回归测试）。
