@@ -4,6 +4,8 @@
 
 核心目标：**10 万级提交也能流畅平移缩放的星轨画布 + 多分支关系（PR / 冲突 / 对比）叠加可视化**。
 
+![CommitOrbit 界面预览](docs/screenshots/commitorbit-overview.png)
+
 ## 技术架构
 
 ```text
@@ -50,17 +52,17 @@ Rust 核心
 
 ### 开发模式运行
 ```powershell
-cd E:\commitorbit
+cd <项目目录>
 npm install
 npm run tauri dev
 ```
-启动后自动恢复上次打开的本地 Git 仓库（首次启动为空画布提示，不再默认加载模拟压测数据）。输入本地 Git 仓库路径（如 `E:\IDEA\codehub`）点击「打开仓库」即可查看真实提交星轨、行级 Diff 与合并冲突预检；在终端对该仓库执行 `git commit` 等操作，星轨会自动生长。
+启动后自动恢复上次打开的本地 Git 仓库（首次启动为空画布提示，不再默认加载模拟压测数据）。输入本地 Git 仓库路径（如 `D:\your-repo`）点击「打开仓库」即可查看真实提交星轨、行级 Diff 与合并冲突预检；在终端对该仓库执行 `git commit` 等操作，星轨会自动生长。
 
 ### 打包免服务器单文件 EXE（内嵌前端 dist，不依赖 Vite 运行）
 ```powershell
 # Release EXE（日常大仓压测与分发推荐；首次编译 Rust 依赖较久）
 npm run exe:release
-# 产物：E:\commitorbit\src-tauri\target\release\commitorbit.exe
+# 产物：src-tauri\target\release\commitorbit.exe
 
 # Debug EXE（增量编译快，仅用于快速调试）
 npm run exe:debug
@@ -86,6 +88,11 @@ cd src-tauri; $env:Path = "$env:USERPROFILE\.cargo\bin;$env:Path"; cargo test --
 # 窗口工作区适配（window_fit：外框超出工作区时按标题栏厚度缩小并居中、未超出不打扰），
 # 以及基于 Tauri mock runtime 的完整 IPC 参数序列化 + 外部 git 提交触发 repo-changed 事件验证
 ```
+
+## 测试与审查报告
+
+- **[docs/TEST_REPORT.md](docs/TEST_REPORT.md)**：测试与验收总报告——自动化测试矩阵（Rust 29 项单测、前端 8 组回归、M2 9 组、M4 11 项、15 万节点布局压测）、最新实测数据（Release 打开 10 万提交 ~0.48s、前端 JS gzip 71.22 kB 等）、专项安全边界验证与八轮代码审查闭环记录。
+- **[docs/reviews/](docs/reviews/)**：八轮独立代码复审报告原文（`round1.md` ~ `round8.md`）。第八轮复审完全签收，最终基线 0 个待修缺陷（P1/P2/P3）。
 
 ## 已实现（M1 里程碑）
 - 三层 Canvas 高性能渲染 + LOD 缩放降级 + 标签池复用
