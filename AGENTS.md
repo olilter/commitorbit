@@ -113,7 +113,7 @@ E:\commitorbit\
 │   ├── bench-layout.mjs       # 10 万布局性能与不变量测试脚本（npm run test:layout）
 │   ├── test-m2.mjs            # M2 前插合并/泳道保持/镜头补偿/Diff 解析测试（npm run test:m2）
 │   ├── test-m4.mjs            # M4-B 行号区间重叠纯函数测试（npm run test:m4）
-│   └── test-regression.mjs    # Store 级回归（7 组）：过期 Diff、前缀增量游标/空页、截断刷新(NEW-1)、清空 loading(NEW-2)、兜底拓扑(NEW-3)、非前缀交错刷新(NEW-4)、5 万已加载前缀快路径(R4-1/2/3)
+│   └── test-regression.mjs    # Store 级回归（8 组）：过期 Diff、前缀增量游标/空页、截断刷新(NEW-1)、清空 loading(NEW-2)、兜底拓扑(NEW-3)、非前缀交错刷新(NEW-4)、5 万已加载前缀快路径(R4-1/2/3)、分支来回切换泳道稳定性
 ├── src-tauri/
 │   ├── Cargo.toml             # crate-type 含 staticlib/cdylib/rlib，lib 名 commitorbit_lib
 │   ├── tauri.conf.json        # devUrl http://localhost:5178，已开启最小 CSP 与 devCsp（worker-src 'self' blob:）

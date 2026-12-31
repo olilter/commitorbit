@@ -67,7 +67,7 @@ npm run exe:debug
 npm run test:layout        # 10 万布局耗时（含宽松性能阈值护栏）/ 严格拓扑校验 / 追加 5 万老节点零位移
 npm run test:m2            # M2 前插合并严格拓扑 / 镜头补偿屏幕零位移 / 虚拟节点 / Diff hunk 解析
 npm run test:m4            # M4-B 行号区间重叠 / 20 万行大补丁栈安全 / 密集交错性能护栏 / 降级预算（11 项）
-npm run test:regression    # 真实打包 Pinia store + Mock IPC（7 组）：Diff 竞态、纯前缀增量游标/空页、截断刷新(>2000)、非前缀交错刷新(NEW-4)、clearSelection 复位 loading、兜底拓扑、5 万已加载前缀快路径(R4-1/2/3)
+npm run test:regression    # 真实打包 Pinia store + Mock IPC（8 组）：Diff 竞态、纯前缀增量游标/空页、截断刷新(>2000)、非前缀交错刷新(NEW-4)、clearSelection 复位 loading、兜底拓扑、5 万已加载前缀快路径(R4-1/2/3)、分支来回切换泳道稳定性
 npm run typecheck          # vue-tsc 类型检查
 npm run build              # 类型检查 + Vite 生产构建（含 conflict.worker 独立分包与 CSP 产物）
 cd src-tauri; $env:Path = "$env:USERPROFILE\.cargo\bin;$env:Path"; cargo test --lib
@@ -117,4 +117,4 @@ cd src-tauri; $env:Path = "$env:USERPROFILE\.cargo\bin;$env:Path"; cargo test --
 > **产品原则**：CommitOrbit 始终是**纯本地、零外部服务依赖的轻量单文件桌面工具**（双击 EXE 即用，不要求联网或运行其他服务）。
 > 原「对接 CodeHub 云端 API 拉取 PR」与「接入 Ollama 本地大模型解释冲突」方案已于 2026-12-31 **明确废弃**。「为什么会分叉 / 为什么会冲突」全部改由**确定性本地算法**回答。
 >
-> **截至 2026-12-31，规划中的 M1 → M2 → M3 → M4 四个里程碑已全部实现，并通过四轮代码审查加固**（`build` / `test:layout` / `test:m2` / `test:m4` 11 项 / `test:regression` 7 组 / `cargo test` 25 项全绿；第二轮复审 NEW-1/2/3 与 R-1/R-2/R-3、第三轮复审 NEW-4/NEW-5/NEW-6、第四轮复审 R4-1~R4-4 均已修复并补回归测试）。
+> **截至 2026-12-31，规划中的 M1 → M2 → M3 → M4 四个里程碑已全部实现，并通过四轮代码审查加固**（`build` / `test:layout` / `test:m2` / `test:m4` 11 项 / `test:regression` 8 组 / `cargo test` 25 项全绿；第二轮复审 NEW-1/2/3 与 R-1/R-2/R-3、第三轮复审 NEW-4/NEW-5/NEW-6、第四轮复审 R4-1~R4-4 均已修复并补回归测试）。

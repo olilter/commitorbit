@@ -231,9 +231,11 @@ export function appendLayout(
     const hint = hints?.get(c.sha)
     let lane: number
     let colorIdx: number
-    if (matching.length > 0 && (!hint || matching.includes(hint.lane))) {
+    if (matching.length > 0) {
+      // 已有泳道正在等待此提交时必须在 matching 中选择（hint 仅在 matching 内起 tie-break 作用），
+      // 否则另开新泳道且不清除 matching 会导致线性链逐节点递增泳道（切分支后斜阶梯/连线打卷根因）
       lane = hint && matching.includes(hint.lane) ? hint.lane : matching[0]
-      colorIdx = hint ? hint.colorIdx : lanes[lane]!.colorIdx
+      colorIdx = hint && lane === hint.lane ? hint.colorIdx : lanes[lane]!.colorIdx
       for (let m = 0; m < matching.length; m++) {
         if (matching[m] !== lane) setLaneSlot(state, matching[m], null)
       }
@@ -290,10 +292,8 @@ export function appendLayout(
       for (let p = 0; p < parents.length; p++) {
         const ps = parents[p]
         let targetLane = -1
-        if (p > 0) {
-          const ls = lanesExpectingSha(state, ps)
-          if (ls.length) targetLane = ls[0]
-        }
+        const ls = lanesExpectingSha(state, ps)
+        if (ls.length) targetLane = ls[0]
         if (targetLane === -1 && p === 0) targetLane = lane
         else if (targetLane === -1) {
           targetLane = pickFreeLane(lanes, lane + p)
@@ -379,7 +379,8 @@ export function edgeGeometry(
     // 三次贝塞尔控制点
     if (orientation === 'orbit') {
       const dx = parent.x - x1
-      const bend = Math.min(Math.abs(dx) * 0.48, colGap * 0.9)
+      // bend 带符号（朝父节点方向），保证 |bend| <= 0.48|dx| 使两个控制点 x 严格单调，曲线不回头打卷
+      const bend = Math.sign(dx || -1) * Math.min(Math.abs(dx) * 0.48, colGap * 0.9)
       return [x1, y1, x1 + bend, y1, parent.x - bend, parent.y, parent.x, parent.y]
     } else {
       const dy = parent.y - y1

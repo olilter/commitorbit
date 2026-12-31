@@ -123,4 +123,46 @@ assert(hunks[0].lines[2].type === 'ADD' && hunks[0].lines[2].newLine === 2, '新
 assert(hunks[0].lines[3].type === 'ADD' && hunks[0].lines[3].newLine === 3, '连续新增第二行行号')
 assert(hunks[1].lines[0].newLine === 12, '第二个 hunk 起始新行号')
 
-console.log(JSON.stringify({ ok: true, checks: 'strict-topology, virtual-nodes, zero-screen-shift, lane-hints, drag-offsets, linear-range, diff-hunks' }))
+// 分支来回切换（含切到旧祖先分支导致 defaultBranch 改变）布局回归：不得出现逐节点递增泳道斜阶梯，连线贝塞尔不回头打卷
+{
+  const { edgeGeometry } = await import('../src/core/layout.ts')
+  const shas = Array.from({ length: 14 }, (_, i) => (4000000 + i).toString(16).padStart(8, '0') + '0'.repeat(32))
+  const chain = shas.map((s, i) => ({ sha: s, parents: i + 1 < shas.length ? [shas[i + 1]] : [], author: 't', time: 100 - i, subject: 'c' + i }))
+  const bySha = new Map(chain.map((c, i) => [c.sha, i]))
+  const refsMain = [
+    { name: 'main', fullName: 'refs/heads/main', sha: shas[0], kind: 'branch', isHead: true },
+    { name: 'feature', fullName: 'refs/heads/feature', sha: shas[10], kind: 'branch', isHead: false }
+  ]
+  const refsFeat = refsMain.map(r => ({ ...r, isHead: r.name === 'feature' }))
+  let prev = createLayoutState(refsMain, 'main', 'orbit')
+  appendLayout(prev, chain, refsMain, 'main')
+  computeMainChain(prev, new Map(chain.map(c => [c.sha, c])), 'main', refsMain)
+  assert(prev.maxLane === 0, '初始线性链应全部在 lane 0')
+
+  for (let round = 0; round < 5; round++) {
+    for (const [rList, defB, backMain] of [[refsFeat, 'feature', false], [refsMain, 'main', true]]) {
+      const st = createLayoutState(rList, defB, 'orbit')
+      appendLayout(st, chain, rList, defB, buildLaneHints(prev))
+      computeMainChain(st, new Map(chain.map(c => [c.sha, c])), defB, rList)
+      assert(countTopologyViolations(chain) === 0, `第 ${round} 轮切分支拓扑违例`)
+      assert(st.maxLane <= 1, `切分支后线性链不得逐节点递增泳道，实际 maxLane=${st.maxLane}（lanes=${st.nodes.map(n => n.lane)}）`)
+      if (backMain) {
+        assert(st.nodes.every(n => n.lane === 0 && n.by === 0), `切回 main 后线性链应恢复全在 lane 0（实际 lanes=${st.nodes.map(n => n.lane)}）`)
+      }
+      for (let i = 0; i < chain.length - 1; i++) {
+        const c = st.nodes[i]
+        const p = st.nodes[i + 1]
+        const [, , c1x, , c2x, , x2] = edgeGeometry(c, p, 'orbit', c.lane, st.laneGap, st.colGap)
+        const dx = x2 - c.x
+        assert(
+          (c1x - c.x) * dx >= 0 && (x2 - c2x) * dx >= 0 && Math.abs(c1x - c.x) < Math.abs(dx),
+          `orbit 贝塞尔控制点 x 非单调可能打卷: c1x=${c1x}, c2x=${c2x}, x1=${c.x}, x2=${x2}`
+        )
+      }
+      prev = st
+    }
+  }
+  assert(bySha.size === chain.length, '线性链索引完整')
+}
+
+console.log(JSON.stringify({ ok: true, checks: 'strict-topology, virtual-nodes, zero-screen-shift, lane-hints, drag-offsets, linear-range, branch-switch-lanes, diff-hunks' }))

@@ -6,6 +6,7 @@
 // - NEW-3：loadMoreLocal parentAlreadyLoaded 兜底重建后新提交排在父节点之前，拓扑 0 违例
 // - NEW-4：非截断但非前缀新增（addedIsPrefix=false）与旧历史交错时走一致前缀 headPage 替换，旧/新提交零丢失且不额外重取 Diff
 // - R4-1/R4-2/R4-3：5 万已加载 + 1 纯前缀新增走增量快路径（不丢最旧提交、选区保留、游标 +1、小载荷、不重取 Diff）
+// - 分支来回切换布局：切到旧祖先分支再切回 main（defaultBranch 变化触发带 hints 重建），线性链不形成斜阶梯且切回恢复单线
 import { build } from 'esbuild'
 import { mkdtempSync, writeFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -650,6 +651,63 @@ function countLayoutTopoViolations(store) {
   }
 }
 
+// ===================== 用例组 8：分支来回切换后线性链不形成泳道阶梯 =====================
+{
+  const total = 14
+  const oldOrder = Array.from({ length: total }, (_, i) => mkCommit(i, i + 1 < total ? i + 1 : null))
+  let currentBranch = 'main'
+  const mkBranchInfo = () => {
+    const tipSha = currentBranch === 'main' ? oldOrder[0].sha : oldOrder[10].sha
+    return {
+      ...mkRepoInfo(tipSha),
+      headBranch: currentBranch,
+      defaultBranch: currentBranch,
+      refs: [
+        { name: 'main', fullName: 'refs/heads/main', sha: oldOrder[0].sha, kind: 'branch', isHead: currentBranch === 'main' },
+        { name: 'feature', fullName: 'refs/heads/feature', sha: oldOrder[10].sha, kind: 'branch', isHead: currentBranch === 'feature' }
+      ]
+    }
+  }
+  globalThis.__git = {
+    openLocalRepository: async () => [mkBranchInfo(), { commits: oldOrder, nextCursor: null, hasMore: false }],
+    fetchWorktreeOverview: async () => ({ hasChanges: false, staged: 0, unstaged: 0, untracked: 0, untrackedPaths: [], truncated: false }),
+    stopRepositoryWatch: async () => {},
+    listUndoStack: async () => [],
+    fetchCommitDetail: async (sha) => ({ sha, parents: [], author: '', email: '', time: 1, message: 'm', files: [] }),
+    fetchCommitDiff: async (_p, sha) => emptyDiff(sha),
+    switchBranch: async (_p, name) => { currentBranch = name; return mkBranchInfo() },
+    refreshRepository: async () => ({
+      info: mkBranchInfo(),
+      added: [],
+      addedTotal: 0,
+      addedIsPrefix: false,
+      addedTruncated: false,
+      headPage: { commits: oldOrder, nextCursor: null, hasMore: false },
+      totalCount: total,
+      historyRewritten: false
+    })
+  }
+
+  const { makeStore } = await import(pathToFileURL(outFile).href + '?v=8')
+  const store = await makeStore()
+  await store.openRepo('E:/mock-repo')
+  assert(store.layout.nodes.filter(n => !n.virtual).every(n => n.lane === 0), '初始 main 线性链应全部在 lane 0')
+
+  for (let round = 0; round < 5; round++) {
+    const featInfo = await store.runSwitchBranch('feature', false)
+    assert(!!featInfo, `第 ${round} 轮切到 feature 应成功: ${store.opsError}`)
+    const featLanes = store.layout.nodes.filter(n => !n.virtual).map(n => n.lane)
+    assert(countLayoutTopoViolations(store) === 0, `切到 feature 后拓扑违例必须为 0（round ${round}）`)
+    assert(store.layout.maxLane <= 1 && new Set(featLanes).size === 1, `切到 feature 后线性链应在同一水平泳道（实际 lanes=${featLanes.join(',')}）`)
+
+    const mainInfo = await store.runSwitchBranch('main', false)
+    assert(!!mainInfo, `第 ${round} 轮切回 main 应成功: ${store.opsError}`)
+    const mainLanes = store.layout.nodes.filter(n => !n.virtual).map(n => n.lane)
+    assert(countLayoutTopoViolations(store) === 0, `切回 main 后拓扑违例必须为 0（round ${round}）`)
+    assert(mainLanes.every(l => l === 0), `切回 main 后线性链应恢复全在 lane 0（实际 lanes=${mainLanes.join(',')}）`)
+  }
+}
+
 console.log(JSON.stringify({
   ok: true,
   suite: 'test:regression',
@@ -660,7 +718,8 @@ console.log(JSON.stringify({
     'NEW-2-clear-selection-loading-reset',
     'NEW-3-loadmore-topology-guard',
     'NEW-4-refresh-nontruncated-interleaved',
-    'R4-1-prefix-fastpath-payload-cursor-selection'
+    'R4-1-prefix-fastpath-payload-cursor-selection',
+    'branch-switch-linear-lane-stability'
   ]
 }))
 rmSync(tmp, { recursive: true, force: true })
