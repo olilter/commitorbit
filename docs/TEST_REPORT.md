@@ -2,7 +2,7 @@
 
 > **评估基线**：M5 实现提交 `901ef19`（计划文档 `8029414`、后端 `52569ea`、前端与回归 `901ef19`），其后为文档提交 `6942192`/`0a0230c`、第九轮复审修复 `484eaf8`、`988b57d` 与第十轮复审归档/签收提交；M1–M4 交付基线 `66a9d10`（收尾 `4da1580`）
 > **评估日期**：2026-12-31
-> **最终结论**：M1 → M5 五个里程碑全部实现（M5 为「星轨内提交工作台」，按 `docs/PLAN-M5-COMMIT.md` T1–T11 落地）；自动化验收全绿（Rust 48 项单测、`test:m5` 136 项断言、`test:regression` 8 组、`test:m2` 9 组、`test:m4` 11 项、`test:layout`、`typecheck`、`build`、`clippy` 0 警告、Release 打包）；**第九轮复审指出的 2 项 P2（R9-1、R9-2）与 4 项 P3（R9-3~R9-6）已全部修复（`484eaf8`）并补回归，第十轮独立复审完全签收：R9-1~R9-6 全部关闭、0 个新增 P1/P2/P3 待修缺陷，M5 关闭；GUI 拖动/缩放帧率实测与录屏已补齐（§三.1、`docs/perf/gui-fps.json`、`docs/screenshots/gui-drag-zoom.gif`）**。
+> **最终结论**：M1 → M5 五个里程碑全部实现（M5 为「星轨内提交工作台」，按 `docs/PLAN-M5-COMMIT.md` T1–T11 落地）；自动化验收全绿（Rust 48 项单测、`test:m5` 145 项断言、`test:regression` 8 组、`test:m2` 9 组、`test:m4` 11 项、`test:layout`、`typecheck`、`build`、`clippy` 0 警告、Release 打包）；**第九轮复审指出的 2 项 P2（R9-1、R9-2）与 4 项 P3（R9-3~R9-6）已全部修复（`484eaf8`）并补回归，第十轮独立复审完全签收：R9-1~R9-6 全部关闭、0 个新增 P1/P2/P3 待修缺陷，M5 关闭；GUI 拖动/缩放帧率实测与录屏已补齐（§三.1、`docs/perf/gui-fps.json`、`docs/screenshots/gui-drag-zoom.gif`）**。
 
 本报告汇总项目的自动化测试基线、关键性能实测、专项边界验证与代码审查闭环记录。前十轮审查均为**只读独立复审**：不修改业务源码，所有写仓库型验证都在系统临时目录的隔离仓库中执行，不触碰真实项目仓库；每轮报告原文存档在 [`docs/reviews/`](reviews/)。M5 功能验证以本仓库自动化套件（R1–R17 / F1–F10）为准，第九轮发现已修复并通过第十轮复核签收。
 
@@ -14,7 +14,7 @@
 |---|---|---|
 | Rust 单元 / IPC 测试 | 拓扑分页与游标越界保护、Diff 精确 numstat 与 `---` 内容行、三点对比 merge-base 退出码语义、刷新截断 / 前缀 / 非截断交错 headPage 合同、工作区超限截断、合并预检 4MiB 截断与超时保守降级、M3 写操作与 Undo CAS / 外部 HEAD 漂移、M4 分叉归因、**M5 工作区文件状态解析 / 暂存与取消暂存 / 提交校验与 hook 失败 / 提交撤销（分支 CAS、unborn、detached `--no-deref`、外部提交 CAS 冲突、detached 后外部建分支再撤销返回 `HEAD_DRIFTED`）/ 4MiB 截断时 `stagedCount` 精确统计（R9-4）**、窗口工作区适配、Tauri mock runtime IPC 序列化（含 M5 参数往返）+ 外部 git 提交触发 `repo-changed` | `cargo test --lib`（**48 项**，全部在 `%TEMP%` 自建仓库） |
 | 前端回归 | 真实 Pinia store + Mock IPC：Diff 竞态、纯前缀增量游标 / 空页、截断刷新（>2000）、非前缀交错刷新、`clearSelection` 复位 loading、兜底拓扑、5 万已加载前缀快路径、分支来回切换泳道稳定性 | `npm run test:regression`（8 组） |
-| M5 提交工作台回归 | 真实 Pinia store + Mock IPC（F1–F7）：仅在选中 UNCOMMITTED 加载、勾选暂存非乐观、草稿跨刷新保留/切仓库清空/重开同仓保留（R9-3）、提交成功前缀刷新与 Undo、提交失败保留草稿、禁用态与连点防抖、撤销后 UNCOMMITTED 复原；真实 `CommitWorkbench.vue` SSR（F8）：空态/错误条/截断/200 行折叠/禁用态/datalist/预览；自定义渲染器挂载（F9/F9b）：复选框失败 DOM 回滚、成功保持勾选（R9-2）；截断 `stagedCount` 解耦（F10/R9-4） | `npm run test:m5`（**136 项断言**） |
+| M5 提交工作台回归 | 真实 Pinia store + Mock IPC（F1–F7）：仅在选中 UNCOMMITTED 加载、勾选暂存非乐观、草稿跨刷新保留/切仓库清空/重开同仓保留（R9-3）、提交成功前缀刷新与 Undo、提交失败保留草稿、禁用态与连点防抖、撤销后 UNCOMMITTED 复原；真实 `CommitWorkbench.vue` SSR（F8）：空态/错误条/截断/200 行折叠/禁用态/datalist/预览；自定义渲染器挂载（F9/F9b）：复选框失败 DOM 回滚、成功保持勾选（R9-2）；截断 `stagedCount` 解耦（F10/R9-4） | `npm run test:m5`（**145 项断言**） |
 | 布局算法压测 | 15 万节点生成 / 布局耗时、追加 5 万节点老节点零位移、严格拓扑违例检查、最大泳道数 | `npm run test:layout` |
 | M2 功能回归 | 严格拓扑、虚拟节点、镜头补偿屏幕零位移、泳道提示、拖拽偏移、横向星轨默认取景与 resize 相机锚定、Diff hunk 解析等 9 组 | `npm run test:m2` |
 | M4 功能回归 | 行号区间重叠归因、20 万行大补丁栈安全、密集交错性能护栏、降级预算等 11 项 | `npm run test:m4` |
@@ -32,12 +32,12 @@
 | M2 回归 | `npm run test:m2` | ✅ 通过 | `ok:true`，9 组（strict-topology … orbit-camera-framing、diff-hunks） |
 | M4 回归 | `npm run test:m4` | ✅ 通过 | `ok:true`，cases=11 |
 | 回归测试 | `npm run test:regression` | ✅ 通过 | `ok:true`，8 组；5 万已加载前缀快路径 headPage=2000、载荷 314.0 KiB、刷新约 157~171ms |
-| **M5 提交工作台回归** | `npm run test:m5` | ✅ 通过 | `ok:true`，**136 项断言**（store F1–F7 + 真实 `CommitWorkbench.vue` SSR F8 + 自定义渲染器挂载 F9/F9b + 截断计数 F10） |
-| 生产构建 | `npm run build` | ✅ 通过 | `index-*.js` 209.10 kB → gzip **75.25 kB**；`conflict.worker` gzip 11.21 kB；CSS gzip 7.00 kB |
+| **M5 提交工作台回归** | `npm run test:m5` | ✅ 通过 | `ok:true`，**145 项断言**（store F1–F7 + 真实 `CommitWorkbench.vue` SSR F8 + 自定义渲染器挂载 F9/F9b + 截断计数 F10 + 选区自愈 F11） |
+| 生产构建 | `npm run build` | ✅ 通过 | `index-*.js` 209.32 kB → gzip **75.29 kB**；`conflict.worker` gzip 11.21 kB；CSS gzip 7.00 kB |
 | Rust 单测 | `cargo test --lib` | ✅ 通过 | **48 passed / 0 failed**（M5 新增 19 项：R1–R17 + 截断 `stagedCount` 单测；全量实测约 34s，机器负载敏感） |
 | 静态检查 | `cargo clippy --all-targets -- -D warnings` | ✅ 通过 | 0 警告 |
 | 格式化 | `cargo fmt --check` | ⚠️ 已知存量 | 存量文件存在格式漂移（非功能问题，沿用不整仓格式化策略） |
-| Release 打包 | `npm run exe:release` | ✅ 通过 | 产出 `src-tauri/target/release/commitorbit.exe`（**14,325,760 字节**，**17:27 构建**，内嵌前端 dist；在第九轮修复提交 `484eaf8` 之后重建，构建时无任何源码/测试/配置比 EXE 更新，满足「EXE 晚于最后一次代码提交」证据链，R9-6） |
+| Release 打包 | `npm run exe:release` | ✅ 通过 | 产出 `src-tauri/target/release/commitorbit.exe`（**14,325,760 字节**，**17:27 首次构建、19:09 实测修复后重建**，内嵌前端 dist；均满足「EXE 晚于最后一次源码改动」证据链，R9-6） |
 | 独立前端断言 | 真实 `src/stores/graph.ts`（仅 mock `services/git`）+ 真实 `PrecheckList.vue` SSR（R8 历史记录） | ✅ 通过 | 26/26 PASS（store 13 + SSR 13） |
 
 ---
@@ -120,7 +120,7 @@
 
 > 备注：`commit_missing_identity_is_friendly`（原计划可选）未落为单测——跨平台环境变量隔离不稳，`IDENTITY_MISSING` 分支通过代码路径与错误码契约保障，留待独立复审或手工验收复核。
 
-### 5.2 前端回归（F1–F10，`npm run test:m5`，136 项断言全绿）
+### 5.2 前端回归（F1–F11，`npm run test:m5`，145 项断言全绿）
 
 | 编号 | 用例（`scripts/test-m5.mjs`） | 结果 |
 |---|---|---|
@@ -134,6 +134,9 @@
 | F8 | `commit_workbench_ssr_states`：真实 `CommitWorkbench.vue` 服务端渲染断言——未加载/空态文案、错误条与成功提示、截断提示、空仓库提示、230 项仅渲染 200 行 + 「还有 30 项未显示」、四类禁用态与可用态（含 tooltip 原因）、状态徽标与重命名旧→新路径、`+N −M` 与预览 Diff、datalist 去重上限 50 | ✅ |
 | F9 / F9b | 真实 `CommitWorkbench.vue` 用 Vue 自定义渲染器挂载，复刻浏览器「先原生翻转 `checked` 再派发 `change`」：后端失败（`INDEX_LOCKED`）后 `el.checked` 必须回滚为 `false`、徽标/store 保持未暂存（R9-2）；成功后 `stagedCount=1` 且复选框保持勾选 | ✅ |
 | F10 | 截断 `stagedCount` 解耦（R9-4）：`entries` 仅未跟踪条目、`truncated=true`、`stagedCount=2` 时 store 取后端值 2、提交按钮可用、不得显示「暂存区为空」；缺失 `stagedCount` 字段时回退按 `entries` 统计 | ✅ |
+| F11 | 选区自愈（实测反馈缺陷）：把全部改动提交后工作区干净、`UNCOMMITTED` 节点消失 → 选区必须自动清空（不得保留幽灵选区），`activeDiff/compareDiff` 归零；之后单击真实提交为单选、再点另一个才进入双选，且双选不含虚拟节点 | ✅ |
+
+> **实测反馈修复（2026-12-31 19:09，在演示仓库 `E:\gittestdemo` 实测发现）**：现象是「提交全部改动后 `UNCOMMITTED` 节点消失但选区仍停在它上面，右栏显示已消失的『工作区未提交』，再点真实提交就组成幽灵双选」。根因：`performRefresh` 的 prefixFastPath 与无变化分支未清理失效虚拟选区（`selectedShas` 里 `UNCOMMITTED`/`STASH-*` 被恒放行）。修复：`performRefresh` 收敛处按刷新后 `commits`（含现存虚拟节点）回收失效选区并复位 diff，`runUndoLast` 改为按 UNCOMMITTED 节点是否存在刷新工作区列表；新增回归 F11。部分提交（仍有剩余改动）时节点仍在、选区保留，F4 语义不变。
 
 ### 5.3 手工验收清单（§5.3）执行情况
 
@@ -169,7 +172,7 @@
 | 第九轮 | `0a0230c`（M5） | 2 项 P2：R9-1 detached 提交后外部建分支再撤销会把符号 HEAD 改写为裸 OID 且撤销未生效；R9-2 复选框失败态 DOM 未回滚。4 项 P3：R9-3 重开同仓清草稿、R9-4 4MiB 截断时 `stagedCount` 误判、R9-5 AGENTS 两处旧数字、R9-6 Release EXE 构建早于 `ops.rs` 最终修改 | 全部修复：R9-1 预检/执行前校验 HEAD 仍游离（`HEAD_DRIFTED` 保留栈顶）+ R17；R9-2 `onToggle` 显式回写 + F9/F9b；R9-3 A→A 保留草稿 + F3；R9-4 后端 `stagedCount` 精确统计 + 前端优先取值 + Rust 单测/F10；R9-5 文档数字同步；R9-6 在修复提交 `484eaf8` 之后重建 EXE（17:27 构建，14,325,760 字节，源码/测试/配置均早于 EXE）；另修正 O-1 存量表述；第十轮复审已逐项核验关闭（见下行） | [round9.md](reviews/round9.md) |
 | 第十轮 | `484eaf8`/`988b57d`（第九轮修复） | R9-1~R9-6 逐项核验全部关闭（变异测试证实 R17、F9/F9b、F10 均非空转）；复核无回归；**完全签收，0 个新增 P1/P2/P3**；仅 5 条观察项无需改业务代码（`AGENTS.md:351` PLAN 引用措辞、`symbolic_head_ref` 失败放行 + 微秒级 TOCTOU、`count_staged_files` 8MiB 回退、round9 报告未落盘【本轮归档已补】、O-2~O-11 继承状态） | 复审通过，R9-1~R9-6 关闭，**M5 关闭** | [round10.md](reviews/round10.md) |
 
-> 说明：审查过程中关闭的阻断项以 P1/P2 计，第八轮基线实现 **0 个 P1/P2/P3 待修缺陷**；第九轮（M5）发现 2 项 P2 + 4 项 P3，已全部修复并补回归（Rust 48 项、`test:m5` 136 断言），**第十轮复审完全签收（0 个新增待修缺陷，M5 关闭）**。O-1（降级保留 `already_up_to_date`）、O-2（`--allow-unrelated-histories` 重试超时无独立单测）、O-3（生产 90 秒超时取舍）均为经评审确认的有意行为，记录于 `AGENTS.md` 第 15、16 条契约。
+> 说明：审查过程中关闭的阻断项以 P1/P2 计，第八轮基线实现 **0 个 P1/P2/P3 待修缺陷**；第九轮（M5）发现 2 项 P2 + 4 项 P3，已全部修复并补回归（Rust 48 项、`test:m5` 145 断言），**第十轮复审完全签收（0 个新增待修缺陷，M5 关闭）**。O-1（降级保留 `already_up_to_date`）、O-2（`--allow-unrelated-histories` 重试超时无独立单测）、O-3（生产 90 秒超时取舍）均为经评审确认的有意行为，记录于 `AGENTS.md` 第 15、16 条契约。
 
 ---
 
@@ -184,7 +187,7 @@ npm run build
 npm run test:layout        # 15 万布局耗时 / 严格拓扑 / 追加 5 万零位移
 npm run test:m2            # M2 9 组回归
 npm run test:m4            # M4 11 项归因回归
-npm run test:m5            # M5 提交工作台 136 项断言（真实 store F1–F7 + CommitWorkbench.vue SSR F8 + 自定义渲染器挂载 F9/F9b + 截断计数 F10）
+npm run test:m5            # M5 提交工作台 145 项断言（真实 store F1–F7 + CommitWorkbench.vue SSR F8 + 自定义渲染器挂载 F9/F9b + 截断计数 F10）
 npm run test:regression    # 真实 Pinia store 8 组回归
 
 # Rust 单测（先确保 cargo 在 PATH；cargo 相关命令请串行执行）
@@ -210,8 +213,8 @@ npm run exe:release        # 产物：src-tauri/target/release/commitorbit.exe
 | 维度 | 结论 |
 |---|---|
 | 功能正确性 | ✅ M1–M5 全部实现；M5 按 `docs/PLAN-M5-COMMIT.md` 完成工作区文件级状态、暂存/取消暂存、提交与可撤销提交；前十轮审查问题全部闭环 |
-| 前端展示与交互 | ✅ M1–M4 卡片 / 弧线 / 按钮隐藏 / 兜底提示 / 默认取景 / 窗口适配经真实 SSR 与桌面端实测；**M5 提交工作台经真实 `CommitWorkbench.vue` SSR + 自定义渲染器挂载共 136 项断言验证（含空态/错误/截断/折叠/禁用态/datalist/预览/复选框失败 DOM 回滚与成功保持）** |
+| 前端展示与交互 | ✅ M1–M4 卡片 / 弧线 / 按钮隐藏 / 兜底提示 / 默认取景 / 窗口适配经真实 SSR 与桌面端实测；**M5 提交工作台经真实 `CommitWorkbench.vue` SSR + 自定义渲染器挂载共 145 项断言验证（含空态/错误/截断/折叠/禁用态/datalist/预览/复选框失败 DOM 回滚与成功保持）** |
 | 性能与稳定性 | ✅ 15 万节点布局 ~206ms；Release 10 万提交打开 ~0.48s（M5 探针 `reload_info` 689ms 含测试环境抖动）；5 万前缀刷新 ~0.3MB 载荷；10 万提交仓提交 IPC 965ms、撤销 248ms |
 | 工程化 | ✅ typecheck / layout / m2 / m4 / m5 / regression / build / clippy / Release 打包全绿（Release EXE 14,325,760 字节，17:27 于修复提交 `484eaf8` 之后重建） |
-| 文档一致性 | ✅ README / AGENTS / 本报告已同步 M5 实测数据（Rust 48 项、test:m5 136 断言、gzip 75.25 kB）与 GUI 帧率实测（§三.1、`docs/perf/gui-fps.json`、`docs/screenshots/gui-drag-zoom.gif`、`docs/screenshots/gui-overview-100k.png`） |
+| 文档一致性 | ✅ README / AGENTS / 本报告已同步 M5 实测数据（Rust 48 项、test:m5 145 断言、gzip 75.29 kB）与 GUI 帧率实测（§三.1、`docs/perf/gui-fps.json`、`docs/screenshots/gui-drag-zoom.gif`、`docs/screenshots/gui-overview-100k.png`） |
 | 待修缺陷 | 前九轮 0 个未关闭缺陷：第九轮 2 项 P2 + 4 项 P3 已全部修复并补回归；**第十轮独立复审完全签收：R9-1~R9-6 全部关闭，0 个新增 P1/P2/P3，M5 关闭**（报告 `docs/reviews/round10.md`）；原待补的 GUI 交互录屏已由 `npm run test:gui-perf` 补齐（§三.1） |

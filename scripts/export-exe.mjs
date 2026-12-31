@@ -43,9 +43,23 @@ if (newer.length) {
 }
 
 fs.mkdirSync(OUT_DIR, { recursive: true });
-fs.copyFileSync(SRC, OUT);
-fs.chmodSync(OUT, 0o755);
+/** 先写临时文件再原子替换：目标 EXE 正在运行时也能安全覆盖（Windows 允许对运行中的 exe 做 rename 替换） */
+function copyReplace(src, dst) {
+  const tmp = `${dst}.new-${process.pid}`;
+  fs.copyFileSync(src, tmp);
+  try { fs.chmodSync(tmp, 0o755); } catch { /* ignore */ }
+  try { fs.renameSync(tmp, dst); } catch {
+    try { fs.rmSync(tmp, { force: true }); } catch { /* ignore */ }
+    fs.copyFileSync(src, dst);
+    try { fs.chmodSync(dst, 0o755); } catch { /* ignore */ }
+  }
+}
+copyReplace(SRC, OUT);
 const hash = sha256(OUT);
+if (hash !== sha256(SRC)) {
+  console.error('[export] 校验失败：导出的 EXE 与构建产物不一致');
+  process.exit(1);
+}
 console.log(`[export] ${OUT}`);
 console.log(`         大小 ${fmt(st.size)}，EXE 构建时间 ${st.mtime.toISOString()}，sha256 ${hash.slice(0, 16)}…`);
 
@@ -53,9 +67,10 @@ if (toDesktop) {
   const desktop = path.join(os.homedir(), 'Desktop');
   if (fs.existsSync(desktop)) {
     const dst = path.join(desktop, 'CommitOrbit.exe');
-    fs.copyFileSync(SRC, dst);
-    fs.chmodSync(dst, 0o755);
-    console.log(`[export] 已复制到桌面：${dst}（双击即可启动；sha256 校验 ${sha256(dst) === hash ? '一致' : '不一致'}）`);
+    copyReplace(SRC, dst);
+    const ok = sha256(dst) === hash;
+    console.log(`[export] 已复制到桌面：${dst}（双击即可启动；sha256 校验 ${ok ? '一致' : '不一致'}）`);
+    if (!ok) console.log('[export] 桌面旧副本可能正在运行被占用：请关闭 CommitOrbit 后重新执行 npm run exe:export:desktop');
   } else {
     console.log('[export] 未找到桌面目录，跳过桌面复制');
   }

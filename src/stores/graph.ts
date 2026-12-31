@@ -938,6 +938,28 @@ export const useGraphStore = defineStore('graph', () => {
           void refreshSelectionDiffs()
         }
       }
+      // 选区自愈：虚拟节点（UNCOMMITTED / STASH-*）可能因「提交后工作区干净」「stash 被 pop/drop」或外部命令而消失，
+      // 若选区仍保留已不存在的 SHA，会留下幽灵选区（右栏停在已消失的「工作区未提交」，甚至与真实提交组成双选）。
+      // 按刷新后的 commits（含现存虚拟节点）回收失效选区；仍有剩余改动时 UNCOMMITTED 仍存在，选区保留（F4 语义不变）。
+      {
+        const validShas = new Set(commits.value.map(c => c.sha))
+        const nextSel = selectedShas.value.filter(s => validShas.has(s))
+        if (nextSel.length !== selectedShas.value.length) {
+          selectedShas.value = nextSel
+          if (nextSel.length === 0) {
+            activeDiff.value = null
+            compareDiff.value = null
+            activeDiffError.value = ''
+            compareDiffError.value = ''
+            activeDiffLoading.value = false
+            compareDiffLoading.value = false
+            diffSeq++
+            compareSeq++
+          }
+          void refreshSelectionDiffs()
+          syncLinks()
+        }
+      }
       syncLinks()
       bump()
     } catch (e) {
@@ -1221,8 +1243,9 @@ export const useGraphStore = defineStore('graph', () => {
       const info = await undoLast(repoInfo.value.path)
       if (mode.value === 'local') {
         await performRefresh(false)
-        // M5：撤销提交后改动回到暂存区；若正选中 UNCOMMITTED 节点，重新拉取工作区列表与提交预览
-        if (selectedShas.value.length === 1 && selectedShas.value[0] === WORKTREE_SHA) {
+        // M5：撤销提交后改动回到暂存区；只要 UNCOMMITTED 节点存在就重新拉取工作区列表与提交预览
+        // （提交把工作区清空时选区会被刷新自愈清空，不能再以「选区是否为 UNCOMMITTED」作为条件）
+        if (commits.value.some(c => c.sha === WORKTREE_SHA)) {
           await loadWorktreeChanges()
         }
         commitNotice.value = ''

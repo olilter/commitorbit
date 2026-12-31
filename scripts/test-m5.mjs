@@ -627,6 +627,58 @@ function findNode(node, pred) {
   assert(env.callsOf('fetchWorktreeChanges').length >= 2, 'F4 提交后重新拉取工作区列表')
 }
 
+// ===================== F11 stale_worktree_selection_pruned_after_full_commit =====================
+// 实测反馈缺陷：把全部改动提交后 UNCOMMITTED 节点消失，但选区仍保留已不存在的 UNCOMMITTED，
+// 右栏停在已消失的「工作区未提交」，此时再点真实提交会与之组成幽灵双选（双选对比卡出现已消失的条目）。
+{
+  const env = createHarness()
+  const oldCommits = [mkCommit(0, 1), mkCommit(1, null)]
+  const st = env.addRepo(REPO, {
+    commits: oldCommits,
+    entries: [change('a.txt', 'M', ' ')],
+    nextCursor: '2',
+    hasMore: true,
+    totalCount: 2,
+    stagedDiffFiles: ['a.txt']
+  })
+  const newCommit = mkCommit(99, 1)
+  env.commitImpl = async (repoSt, message) => {
+    const subject = message.split('\n')[0].trim()
+    repoSt.commits = [newCommit, ...repoSt.commits]
+    repoSt.headSha = newCommit.sha
+    repoSt.totalCount = repoSt.commits.length
+    repoSt.pendingAdded = [newCommit]
+    repoSt.entries = [] // 全部改动都已提交 → 工作区干净 → UNCOMMITTED 节点消失
+    repoSt.stagedDiffFiles = []
+    return { info: { path: repoSt.path, gitDir: repoSt.path + '/.git', headSha: repoSt.headSha, headBranch: repoSt.headBranch, defaultBranch: 'main', refs: [{ name: 'main', fullName: 'refs/heads/main', sha: repoSt.headSha, kind: 'branch', isHead: true }], stashes: [] }, oid: newCommit.sha, subject, files: 1, insertions: 1, deletions: 0, note: null }
+  }
+  globalThis.__git = env.api
+  const store = makeStore()
+  await store.openRepo(REPO)
+  store.selectSingle(WORKTREE_SHA)
+  await tick()
+  assert(store.commits.some(c => c.sha === WORKTREE_SHA), 'F11 前置：存在 UNCOMMITTED 节点')
+  assert(store.selectedShas.join('|') === WORKTREE_SHA, 'F11 前置：选区为 UNCOMMITTED')
+  store.commitMessage = 'feat: commit everything'
+
+  const done = await store.submitCommit()
+  await tick()
+  assert(!!done, 'F11 submitCommit 应成功')
+  assert(!store.commits.some(c => c.sha === WORKTREE_SHA), 'F11 工作区干净后 UNCOMMITTED 节点应消失')
+  assert(store.layout ? !store.layout.bySha.has(WORKTREE_SHA) : true, 'F11 布局里也不应再有 UNCOMMITTED 节点')
+  assert(store.selectedShas.length === 0, `F11 节点消失后选区必须自动清空（不得保留幽灵选区），实际 ${JSON.stringify(store.selectedShas)}`)
+  assert(store.activeDiff === null && store.compareDiff === null, 'F11 选区清空后 activeDiff / compareDiff 归零')
+
+  // 之后单击真实提交只能是单选，不能与已消失的 UNCOMMITTED 组成幽灵双选
+  store.toggleSelect(newCommit.sha)
+  await tick()
+  assert(store.selectedShas.length === 1 && store.selectedShas[0] === newCommit.sha, `F11 再次点击真实提交应为单选，实际 ${JSON.stringify(store.selectedShas)}`)
+  // 再点另一个真实提交才进入双选，且不含虚拟节点
+  store.toggleSelect(shaOf(0))
+  await tick()
+  assert(store.selectedShas.length === 2 && store.selectedShas.every(s => s !== WORKTREE_SHA), `F11 双选只含真实提交，实际 ${JSON.stringify(store.selectedShas)}`)
+}
+
 // ===================== F5 submit_commit_failure_keeps_draft =====================
 {
   const env = createHarness()
