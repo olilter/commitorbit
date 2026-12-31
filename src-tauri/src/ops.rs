@@ -444,6 +444,16 @@ fn head_snapshot(repo_path: &str) -> (Option<String>, Option<String>) {
     (head_ref, head_oid)
 }
 
+/// HEAD 为符号引用（指向某个分支）时返回完整引用名；游离 HEAD（或读取失败）返回 None。
+fn symbolic_head_ref(repo_path: &str) -> Option<String> {
+    let out = run_git_strs(repo_path, &["symbolic-ref", "-q", "HEAD"], SHORT_TIMEOUT, 64 * 1024).ok()?;
+    if out.code != 0 {
+        return None;
+    }
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if s.is_empty() { None } else { Some(s) }
+}
+
 fn short_ref_display(full: &Option<String>) -> String {
     full.as_deref()
         .map(|s| s.strip_prefix("refs/heads/").unwrap_or(s).to_string())
@@ -690,7 +700,9 @@ fn read_ref_oid(repo_path: &str, ref_full_name: &str) -> Result<Option<String>, 
 }
 
 fn cas_conflict_error(snap: &RefSnapshot, current: Option<&str>) -> OpsError {
-    let subject = if snap.ref_full_name.starts_with("refs/heads/") {
+    let subject = if snap.ref_full_name == "HEAD" {
+        "HEAD 已不在待撤销的游离提交上（可能已切换到分支或外部已有新提交）"
+    } else if snap.ref_full_name.starts_with("refs/heads/") {
         "分支在你操作后又有新提交（或分支指针被外部移动）"
     } else {
         "标签/引用在你操作后已被外部修改"
@@ -722,6 +734,17 @@ fn apply_snapshot_undo(repo_path: &str, snap: &RefSnapshot) -> Result<(), OpsErr
     let expected_new = snap.new_oid.as_deref().ok_or_else(|| OpsError::git("撤销记录缺少 new_oid，无法执行 CAS 回退"))?;
     validate_hex_oid(expected_new)?;
     let out = if snap.ref_full_name == "HEAD" {
+        // R9-1：--no-deref 会直接覆盖 .git/HEAD。执行前再次确认 HEAD 仍为游离（防预检与执行之间的竞态）：
+        // 若 HEAD 已是符号引用，绝不能用 --no-deref 改写它，直接按 HEAD_DRIFTED 取消且不动任何引用。
+        if let Some(sym_ref) = symbolic_head_ref(repo_path) {
+            return Err(OpsError::new(
+                "HEAD_DRIFTED",
+                format!(
+                    "当前 HEAD 已指向分支 {}（不再是游离 HEAD），直接改写会破坏分支引用，已取消本次撤销且未改动任何引用。",
+                    sym_ref.strip_prefix("refs/heads/").unwrap_or(&sym_ref)
+                ),
+            ));
+        }
         // 游离 HEAD 回退必须带 --no-deref：普通 update-ref HEAD 会顺着符号引用移动其指向的分支
         let old = snap
             .old_oid
@@ -813,6 +836,23 @@ pub(crate) fn undo_last_inner(st: &AppState, canonical_path: &str) -> Result<Rep
 
     // 1) 先对所有涉及的引用做 CAS 预检；若外部已推进分支，直接拒绝回退，保持 HEAD 与工作区不动
     for snap in &entry.changes {
+        if snap.ref_full_name == "HEAD" {
+            // R9-1：游离 HEAD 的提交撤销依赖 `update-ref --no-deref HEAD` 直接改写 .git/HEAD。
+            // 若外部在待撤销提交顶端建了分支并切过去（如 `git switch -c tmp`），HEAD 变成符号引用但解析值仍是 new_oid，
+            // 单纯 CAS 会通过，随后 --no-deref 会把符号 HEAD 覆盖成裸 OID（分支 tmp 不动、撤销未生效）。
+            // 这里要求 HEAD 必须仍为游离，否则返回 HEAD_DRIFTED 并保留栈顶（不动任何引用）。
+            if let Some(sym_ref) = symbolic_head_ref(canonical_path) {
+                if read_ref_oid(canonical_path, "HEAD")?.as_deref() == snap.new_oid.as_deref() {
+                    return Err(OpsError::new(
+                        "HEAD_DRIFTED",
+                        format!(
+                            "当前 HEAD 已不再游离，而是指向分支 {}（仍停在待撤销的提交上）。此时撤销会把 HEAD 从分支上脱离而分支本身不动，已取消本次撤销；请先在终端确认该分支（如需撤销，可 git switch --detach 回到该提交后重试）。",
+                            sym_ref.strip_prefix("refs/heads/").unwrap_or(&sym_ref)
+                        ),
+                    ));
+                }
+            }
+        }
         if let Err(mut e) = check_snapshot_cas(canonical_path, snap) {
         // 过期且永远无法安全自动回退的记录移出栈顶，避免卡死整个撤销栈；工作区与分支保持原样
             remove_undo_entry(st, canonical_path, entry.id);
@@ -2225,6 +2265,62 @@ pub(crate) mod tests {
         assert_eq!(git_ok(&tr.path, &["rev-parse", "refs/heads/main"]), main_before, "任何分支引用均不得被移动");
         assert_eq!(git_ok(&tr.path, &["rev-parse", "refs/heads/dev"]), git_ok(&tr.path, &["rev-parse", "dev"]));
         assert_eq!(staged_names(&tr.path), vec!["shared.txt".to_string()], "改动回到暂存区");
+        assert_eq!(undo_len(&st, &p), 0);
+    }
+
+    #[test]
+    fn r17_commit_undo_detached_rejected_when_head_attached_to_new_branch() {
+        // R9-1：detached 提交后外部 `git switch -c tmp` 在顶端建分支并切过去，
+        // 撤销必须返回 HEAD_DRIFTED、保留栈顶，且绝不把符号 HEAD 改写成裸 OID。
+        let tr = make_temp_repo("r17");
+        let p = tr.path.to_string_lossy().to_string();
+        let st = AppState::default();
+        let main_before = git_ok(&tr.path, &["rev-parse", "refs/heads/main"]);
+        git_ok(&tr.path, &["switch", "--detach", "main"]);
+        let old_head = git_ok(&tr.path, &["rev-parse", "HEAD"]);
+        assert_eq!(old_head, main_before);
+
+        fs::write(tr.path.join("shared.txt"), "detached edit for r17\n").unwrap();
+        stage_paths_inner(&st, &p, &["shared.txt".to_string()]).unwrap();
+        let done = commit_worktree_inner(&st, &p, "detached commit r17").unwrap();
+        assert_ne!(done.oid, old_head);
+        assert_eq!(undo_len(&st, &p), 1);
+
+        // 外部：在待撤销提交顶端建分支 tmp 并切过去（HEAD 变为符号引用 refs/heads/tmp）
+        git_ok(&tr.path, &["switch", "-c", "tmp"]);
+        assert_eq!(git_ok(&tr.path, &["symbolic-ref", "-q", "HEAD"]), "refs/heads/tmp");
+        assert_eq!(git_ok(&tr.path, &["rev-parse", "HEAD"]), done.oid);
+        assert_eq!(git_ok(&tr.path, &["rev-parse", "refs/heads/tmp"]), done.oid);
+        let head_file_before = fs::read_to_string(tr.path.join(".git").join("HEAD")).unwrap();
+
+        let err = undo_last_inner(&st, &p).unwrap_err();
+        assert_eq!(err.code, "HEAD_DRIFTED", "err = {err:?}");
+        assert!(err.message.contains("tmp"), "错误文案应指出分支名: {}", err.message);
+        assert_eq!(undo_len(&st, &p), 1, "HEAD_DRIFTED 必须保留栈顶供修复后重试");
+        // 任何引用与 .git/HEAD 均不得被改动
+        assert_eq!(git_ok(&tr.path, &["symbolic-ref", "-q", "HEAD"]), "refs/heads/tmp", "HEAD 必须仍挂在 tmp 分支上");
+        assert_eq!(
+            fs::read_to_string(tr.path.join(".git").join("HEAD")).unwrap(),
+            head_file_before,
+            ".git/HEAD 文件内容不得被改写为裸 OID"
+        );
+        assert_eq!(git_ok(&tr.path, &["rev-parse", "HEAD"]), done.oid);
+        assert_eq!(git_ok(&tr.path, &["rev-parse", "refs/heads/tmp"]), done.oid, "tmp 分支不得被回退");
+        assert_eq!(git_ok(&tr.path, &["rev-parse", "refs/heads/main"]), main_before, "main 不得被移动");
+        assert!(staged_names(&tr.path).is_empty(), "提交后暂存区干净，撤销被拒后仍保持原样");
+        assert_eq!(fs::read_to_string(tr.path.join("shared.txt")).unwrap(), "detached edit for r17\n", "工作区文件内容不变");
+
+        // 回到该提交的游离 HEAD 后，重试撤销应成功；tmp 分支仍停在新提交，不被误伤
+        git_ok(&tr.path, &["switch", "--detach", &done.oid]);
+        undo_last_inner(&st, &p).unwrap();
+        assert_eq!(git_ok(&tr.path, &["rev-parse", "HEAD"]), old_head, "HEAD 回到旧 OID");
+        assert!(
+            run_raw_git(&tr.path, &["symbolic-ref", "-q", "HEAD"]).status.code() != Some(0),
+            "撤销后仍为游离 HEAD"
+        );
+        assert_eq!(git_ok(&tr.path, &["rev-parse", "refs/heads/tmp"]), done.oid, "tmp 分支不受游离撤销影响");
+        assert_eq!(git_ok(&tr.path, &["rev-parse", "refs/heads/main"]), main_before);
+        assert_eq!(staged_names(&tr.path), vec!["shared.txt".to_string()], "游离撤销后改动回到暂存区");
         assert_eq!(undo_len(&st, &p), 0);
     }
 

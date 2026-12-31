@@ -289,7 +289,13 @@ export const useGraphStore = defineStore('graph', () => {
     return stashes.value.find(s => s.virtualSha === sha) || null
   })
   /** 已暂存条目数（提交按钮可用性与预览区提示都依赖它） */
-  const stagedCount = computed(() => (worktreeChanges.value?.entries ?? []).filter(isStagedChange).length)
+  const stagedCount = computed(() => {
+    const w = worktreeChanges.value
+    if (!w) return 0
+    // 4MiB 截断时 entries 可能漏掉已暂存条目：优先后端 diff --cached 精确统计（R9-4）
+    if (typeof w.stagedCount === 'number') return w.stagedCount
+    return (w.entries ?? []).filter(isStagedChange).length
+  })
   /** 最近提交标题（最多 50 条，去重），用于提交信息 datalist 联想（纯前端，无需后端接口） */
   const recentSubjects = computed<string[]>(() => {
     const seen = new Set<string>()
@@ -716,11 +722,14 @@ export const useGraphStore = defineStore('graph', () => {
       opsNotice.value = ''
       opsError.value = ''
       undoStack.value = []
-      // M5 切换仓库：保存旧仓库草稿、恢复新仓库草稿（新仓库无草稿即清空）；列表、预览与提示一并复位
+      // M5 切换仓库：仅在真正换仓时保存旧仓库草稿并恢复新仓库草稿；
+      // 重开同一仓库（A→A）必须保留正在编辑的草稿，不得被空条目覆盖（R9-3）；首次打开才清空
       if (prevRepoPath && !sameRepoPath(prevRepoPath, info.path)) {
         commitDrafts.set(repoDraftKey(prevRepoPath), commitMessage.value)
+        commitMessage.value = commitDrafts.get(repoDraftKey(info.path)) ?? ''
+      } else if (!prevRepoPath) {
+        commitMessage.value = ''
       }
-      commitMessage.value = commitDrafts.get(repoDraftKey(info.path)) ?? ''
       worktreeChanges.value = null
       worktreeChangesError.value = ''
       worktreeChangesLoading.value = false

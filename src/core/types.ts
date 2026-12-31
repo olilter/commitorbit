@@ -108,6 +108,11 @@ export interface WorktreeChanges {
   truncated: boolean
   /** 空仓库（尚无任何提交）：首次提交与取消暂存走特殊语义 */
   headUnborn: boolean
+  /**
+   * 暂存区有改动的文件数（后端统计）：截断时由 git diff --cached 精确计算，
+   * 不随 entries 列表截断而缩水；旧数据/测试 mock 缺失时前端回退为按 entries 统计
+   */
+  stagedCount?: number
 }
 
 export interface WorktreeChange {

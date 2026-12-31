@@ -98,6 +98,9 @@ pub struct WorktreeChanges {
     pub truncated: bool,
     /// 空仓库（尚无任何提交）时为 true，供前端提示首次提交与取消暂存回退策略
     pub head_unborn: bool,
+    /// 暂存区有改动的文件数：与 entries 是否截断解耦（truncated 时由 `git diff --cached` 精确统计，
+    /// 避免截断漏掉已暂存条目时前端误判「没有已暂存改动」而禁用提交，R9-4）
+    pub staged_count: usize,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -806,6 +809,25 @@ pub fn worktree_changes_inner(repo_path: &str) -> Result<WorktreeChanges, String
     worktree_changes_with_limit(repo_path, 4 * 1024 * 1024)
 }
 
+fn is_staged_entry(e: &WorktreeChange) -> bool {
+    let x = e.index_status.as_str();
+    x != " " && x != "?" && x != "!"
+}
+
+/// 统计暂存区有改动的文件数（仅 status 列表被截断时调用，正常路径直接数已解析 entries）。
+/// 显式 `-M` 与 git status 的重命名检测口径对齐，避免用户 `diff.renames=false` 把一次重命名算成两个文件。
+fn count_staged_files(repo_path: &str) -> Option<usize> {
+    let args: Vec<String> = ["diff", "--cached", "--name-only", "-z", "-M"]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    let out = run_git_capped(repo_path, &args, 8 * 1024 * 1024, GIT_DEFAULT_TIMEOUT, true).ok()?;
+    if out.code != 0 {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out.stdout).split('\0').filter(|s| !s.is_empty()).count())
+}
+
 fn worktree_changes_with_limit(repo_path: &str, max_bytes: usize) -> Result<WorktreeChanges, String> {
     let args: Vec<String> = ["status", "--porcelain=v1", "-z", "--untracked-files=all"]
         .into_iter()
@@ -818,10 +840,18 @@ fn worktree_changes_with_limit(repo_path: &str, max_bytes: usize) -> Result<Work
     }
     let entries = parse_status_z(&out.stdout);
     let head_unborn = is_head_unborn(repo_path);
+    let entries_staged = entries.iter().filter(|e| is_staged_entry(e)).count();
+    // 未截断时 entries 完整，直接以列表为准；截断时列表可能漏掉已暂存条目，改用 diff --cached 的精确计数
+    let staged_count = if out.capped {
+        count_staged_files(repo_path).unwrap_or(entries_staged)
+    } else {
+        entries_staged
+    };
     Ok(WorktreeChanges {
         entries,
         truncated: out.capped,
         head_unborn,
+        staged_count,
     })
 }
 
@@ -1530,6 +1560,7 @@ mod tests {
         let res = worktree_changes_inner(&p).unwrap();
         assert!(!res.head_unborn);
         assert!(!res.truncated);
+        assert_eq!(res.staged_count, 1, "重命名已暂存条目应计为 1 个暂存文件");
         let ren = res.entries.iter().find(|e| e.path == "renamed.txt").expect("renamed entry");
         assert_eq!(ren.old_path.as_deref(), Some("hello.txt"));
         assert_eq!(ren.index_status, "R");
@@ -1547,6 +1578,7 @@ mod tests {
         let capped = worktree_changes_with_limit(&p, 16 * 1024).expect("超上限 status 必须返回 Ok 部分结果");
         assert!(capped.truncated, "超过注入上限必须标记 truncated");
         assert!(!capped.entries.is_empty() && capped.entries.len() < 500);
+        assert_eq!(capped.staged_count, 1, "截断时 staged_count 仍由 diff --cached 精确统计（重命名 1 项）");
 
         // 空仓库：head_unborn=true，暂存的新文件为 A （index 有值）
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
@@ -1557,14 +1589,46 @@ mod tests {
         let empty_p = empty.to_string_lossy().to_string();
         let unborn = worktree_changes_inner(&empty_p).unwrap();
         assert!(unborn.head_unborn, "空仓库必须 head_unborn=true");
+        assert_eq!(unborn.staged_count, 0, "空仓库无暂存文件");
         assert_eq!(unborn.entries.len(), 1);
         assert_eq!(unborn.entries[0].path, "first.txt");
         assert_eq!(unborn.entries[0].index_status, "?");
         git(&empty, &["add", "first.txt"]);
         let staged = worktree_changes_inner(&empty_p).unwrap();
         assert!(staged.head_unborn);
+        assert_eq!(staged.staged_count, 1, "unborn 仓库暂存后由 diff --cached 正确计数");
         assert_eq!(staged.entries[0].index_status, "A");
         assert_eq!(staged.entries[0].worktree_status, " ");
         let _ = fs::remove_dir_all(&empty);
+    }
+
+    #[test]
+    fn worktree_changes_truncated_staged_count_is_decoupled_from_entries() {
+        // R9-4：截断导致 entries 只解析到部分记录时，staged_count 仍按 diff --cached 精确给出总数
+        let tr = make_repo();
+        let dir = &tr.path;
+        let p = dir.to_string_lossy().to_string();
+        fs::write(dir.join("a.txt"), "a staged\n").unwrap();
+        fs::write(dir.join("b.txt"), "b staged\n").unwrap();
+        git(dir, &["add", "a.txt", "b.txt"]);
+
+        // 完整列表：2 项均为暂存
+        let full = worktree_changes_inner(&p).unwrap();
+        assert!(!full.truncated);
+        assert_eq!(full.staged_count, 2);
+        assert_eq!(full.entries.len(), 2);
+
+        // 注入上限 10 字节（一条记录 `M  a.txt\0` 为 9 字节）：截断后 entries 只能解析出 1 条，
+        // 但 staged_count 必须仍为 2（不随截断列表缩水）
+        let partial = worktree_changes_with_limit(&p, 10).expect("截断仍返回 Ok");
+        assert!(partial.truncated);
+        assert_eq!(partial.entries.len(), 1, "截断后只解析出部分条目: {:?}", partial.entries);
+        assert_eq!(partial.staged_count, 2, "staged_count 由 diff --cached 精确统计，不受列表截断影响");
+
+        // 上限极小（2 字节，连一条完整记录都放不下）：entries 为空但 staged_count 仍正确，前端不会误禁用提交
+        let empty_entries = worktree_changes_with_limit(&p, 2).expect("极小上限仍返回 Ok");
+        assert!(empty_entries.truncated);
+        assert!(empty_entries.entries.is_empty());
+        assert_eq!(empty_entries.staged_count, 2);
     }
 }

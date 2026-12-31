@@ -9,6 +9,9 @@
 //    F7 提交后 runUndoLast：调用 undo_last、重新拉取工作区列表、UNCOMMITTED 节点重新出现且暂存数量正确
 // B. 真实 CommitWorkbench.vue 服务端渲染（@vue/compiler-sfc 编译 + vue/server-renderer）验证 F8：
 //    空态、错误条、截断提示、>200 行折叠提示、按钮禁用态、datalist 联想、提交预览
+// C. 真实 CommitWorkbench.vue 用 Vue 自定义渲染器挂载验证 F9（R9-2）：
+//    模拟浏览器原生翻转复选框 + change，后端失败后 DOM checked 必须回到原状，成功时与 store 一致
+// 另含 F3 的 A→A 同仓重开草稿保留（R9-3）、F8/F9 的截断 stagedCount 诚实计数（R9-4）
 import { build } from 'esbuild'
 import { createHash } from 'node:crypto'
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
@@ -65,9 +68,9 @@ function vuePlugin() {
 await build({
   stdin: {
     contents: `
-import { createSSRApp, h } from 'vue'
+import { createSSRApp, createRenderer, h, nextTick } from 'vue'
 import { renderToString } from 'vue/server-renderer'
-import { createPinia, setActivePinia } from 'pinia'
+import { createPinia, getActivePinia, setActivePinia } from 'pinia'
 import CommitWorkbench from './src/components/CommitWorkbench.vue'
 import { useGraphStore } from './src/stores/graph.ts'
 
@@ -85,6 +88,89 @@ export async function renderWith(setup) {
   if (setup) await setup(store)
   const html = await renderToString(app)
   return { html, store }
+}
+
+// 极简自定义渲染器宿主：把节点保存为纯对象，props 中 checked/disabled/value 直接写 el[key]，
+// onXxx 存到 el.listeners.xxx，用于在 Node 中复刻「浏览器先原生翻转 checked 再派发 change」的真实顺序。
+function createMiniRenderer() {
+  // 字段尽量模拟 DOM 元素：v-model（vModelText 指令）会访问 addEventListener / tagName / value 等
+  const make = (tag) => ({
+    tag,
+    tagName: String(tag).toUpperCase(),
+    children: [],
+    parent: null,
+    text: '',
+    props: {},
+    listeners: {},
+    domListeners: {},
+    checked: false,
+    disabled: false,
+    value: '',
+    composing: false,
+    addEventListener(ev, fn) { this.domListeners[ev] = fn },
+    removeEventListener(ev) { delete this.domListeners[ev] },
+    dispatchEvent() { return true }
+  })
+  const insert = (child, parent, anchor) => {
+    if (child.parent) {
+      const i = child.parent.children.indexOf(child)
+      if (i >= 0) child.parent.children.splice(i, 1)
+    }
+    child.parent = parent
+    const idx = anchor ? parent.children.indexOf(anchor) : -1
+    if (idx >= 0) parent.children.splice(idx, 0, child)
+    else parent.children.push(child)
+  }
+  const remove = (child) => {
+    const parent = child.parent
+    if (!parent) return
+    const i = parent.children.indexOf(child)
+    if (i >= 0) parent.children.splice(i, 1)
+    child.parent = null
+  }
+  return createRenderer({
+    createElement: (tag) => make(tag),
+    createText: (text) => { const n = make('#text'); n.text = text; return n },
+    createComment: (text) => { const n = make('#comment'); n.text = text; return n },
+    setText: (n, text) => { n.text = text },
+    setElementText: (n, text) => {
+      n.children = []
+      if (text) {
+        const t = make('#text')
+        t.text = text
+        t.parent = n
+        n.children.push(t)
+      }
+    },
+    insert,
+    remove,
+    parentNode: (n) => n.parent,
+    nextSibling: (n) => {
+      if (!n.parent) return null
+      const i = n.parent.children.indexOf(n)
+      return i >= 0 ? (n.parent.children[i + 1] || null) : null
+    },
+    patchProp(el, key, _prev, next) {
+      if (key.startsWith('on') && key.length > 2) {
+        el.listeners[key.slice(2).toLowerCase()] = next
+        return
+      }
+      if (key === 'value' || key === 'checked' || key === 'disabled') {
+        el[key] = next
+      }
+      el.props[key] = next
+    }
+  })
+}
+
+export async function mountWorkbench(store) {
+  const renderer = createMiniRenderer()
+  const app = renderer.createApp({ render: () => h(CommitWorkbench) })
+  app.use(getActivePinia())
+  const root = { tag: 'root', children: [], parent: null, text: '', props: {}, listeners: {} }
+  app.mount(root)
+  await nextTick()
+  return { app, root, store, nextTick }
 }
 `,
     resolveDir: root,
@@ -193,7 +279,8 @@ function createHarness() {
   const changesOf = (st) => ({
     entries: st.entries.map(e => ({ ...e })),
     truncated: !!st.truncated,
-    headUnborn: !!st.headUnborn
+    headUnborn: !!st.headUnborn,
+    stagedCount: stagedCountOf(st)
   })
   const stagedCountOf = (st) => st.entries.filter(isStagedEntry).length
   const overviewOf = (st) => {
@@ -353,7 +440,18 @@ function createHarness() {
 }
 
 const bundle = await import(pathToFileURL(outFile).href)
-const { makeStore, renderWith } = bundle
+const { makeStore, renderWith, mountWorkbench } = bundle
+
+/** 在自定义渲染器生成的节点树中查找第一个满足条件的节点 */
+function findNode(node, pred) {
+  if (!node) return null
+  if (pred(node)) return node
+  for (const c of node.children || []) {
+    const r = findNode(c, pred)
+    if (r) return r
+  }
+  return null
+}
 
 // ===================== F1 workbench_loads_only_for_worktree_node =====================
 {
@@ -465,6 +563,11 @@ const { makeStore, renderWith } = bundle
   // 切回原仓库恢复其按路径保存的草稿
   await store.openRepo(REPO)
   assert(store.commitMessage === 'feat: 草稿标题\n\n正文第二行', `F3 切回原仓库应恢复该仓库草稿: ${JSON.stringify(store.commitMessage)}`)
+
+  // R9-3：重开同一仓库（A→A）不得清空正在编辑的草稿
+  store.commitMessage = 'feat: 重开同仓仍保留的草稿'
+  await store.openRepo(REPO)
+  assert(store.commitMessage === 'feat: 重开同仓仍保留的草稿', `F3 重开同一仓库应保留草稿，实际 ${JSON.stringify(store.commitMessage)}`)
 }
 
 // ===================== F4 submit_commit_success_flow =====================
@@ -860,6 +963,82 @@ const { makeStore, renderWith } = bundle
 
 /** 恢复 SSR 测试中被临时改为 benchmark 的共享 store 模式（renderWith 每次新建 store，此调用仅为语义清晰保留） */
 function storeFixMode() {}
+
+// ===================== F9 checkbox_dom_rollback_on_failure (R9-2) =====================
+// 真实 CommitWorkbench.vue 挂载到极简自定义渲染器，复刻「浏览器先原生翻转 checked → 派发 change」，
+// 验证后端失败时勾选框 DOM 回到原状、成功后与 store 状态一致（SSR 无法覆盖交互事件）。
+{
+  const env = createHarness()
+  env.addRepo(REPO, { entries: [change('a.txt', ' ', 'M')] })
+  env.onStage = async () => { throw { code: 'INDEX_LOCKED', message: '另一个 Git 进程正在操作该仓库（锁文件占用），请稍后重试。' } }
+  globalThis.__git = env.api
+  const store = makeStore()
+  await store.openRepo(REPO)
+  await store.loadWorktreeChanges()
+  const { root, nextTick } = await mountWorkbench(store)
+  const cb = findNode(root, n => n.tag === 'input' && String(n.props['aria-label'] || '') === '暂存 a.txt')
+  assert(!!cb, 'F9 挂载后找到 a.txt 复选框')
+  assert(cb.checked === false, `F9 未暂存条目初始 checked=false，实际 ${cb && cb.checked}`)
+  assert(store.stagedCount === 0, 'F9 前置：已暂存 0 项')
+
+  // 模拟浏览器：原生翻转 checked，再派发 change
+  cb.checked = true
+  cb.listeners.change({ target: cb })
+  await tick(60)
+  await nextTick()
+  assert(store.commitError.includes('另一个 Git 进程'), `F9 失败原因展示在 commitError: ${store.commitError}`)
+  assert(cb.checked === false, `F9 后端失败后勾选框 DOM 必须回滚为未勾选，实际 checked=${cb.checked}`)
+  const row = store.worktreeChanges.entries.find(e => e.path === 'a.txt')
+  assert(row.indexStatus === ' ' && store.stagedCount === 0, 'F9 失败后 store 状态保持未暂存且不误计已暂存')
+  const stagedBadge = findNode(root, n => n.tag === 'span' && String(n.props.class || '').includes('cw-badge'))
+  assert(stagedBadge && String(stagedBadge.children.map(c => c.text).join('')).includes('工作区'), 'F9 失败后行徽标仍为未暂存')
+}
+
+// ===================== F9b checkbox_dom_success_keeps_checked =====================
+{
+  const env = createHarness()
+  env.addRepo(REPO, { entries: [change('a.txt', ' ', 'M')] })
+  globalThis.__git = env.api
+  const store = makeStore()
+  await store.openRepo(REPO)
+  await store.loadWorktreeChanges()
+  const { root, nextTick } = await mountWorkbench(store)
+  const cb = findNode(root, n => n.tag === 'input' && String(n.props['aria-label'] || '') === '暂存 a.txt')
+  assert(!!cb && cb.checked === false, 'F9b 挂载后未暂存条目未勾选')
+  cb.checked = true
+  cb.listeners.change({ target: cb })
+  await tick(100)
+  await nextTick()
+  assert(store.stagedCount === 1, `F9b 成功后 store stagedCount=1，实际 ${store.stagedCount}`)
+  const cb2 = findNode(root, n => n.tag === 'input' && String(n.props['aria-label'] || '') === '暂存 a.txt')
+  assert(cb2 && cb2.checked === true, `F9b 成功后复选框保持勾选，实际 ${cb2 && cb2.checked}`)
+  assert(store.commitError === '', 'F9b 成功后无错误提示')
+}
+
+// ===================== F10 truncated_staged_count_decoupled (R9-4) =====================
+// 4MiB 截断导致 entries 漏掉已暂存条目时，stagedCount 取后端 diff --cached 精确值，提交按钮不得误禁用。
+{
+  const { html, store } = await renderWith((s) => {
+    s.worktreeChanges = { entries: [change('u.txt', '?', '?')], truncated: true, headUnborn: false, stagedCount: 2 }
+    s.commitMessage = 'feat: truncated staged count'
+    s.commitBusy = false
+    s.opsBusy = false
+    s.mode = 'local'
+    s.commitPreview = mkDiff('暂存区 (Index)', [mkFileDiff('a.txt', 1, 0)])
+  })
+  assert(store.stagedCount === 2, `F10 stagedCount 优先取后端精确值 2，实际 ${store.stagedCount}`)
+  const btn = (html.match(/<button[^>]*class="cw-btn cw-commit-btn"[^>]*>[^<]*<\/button>/) || [''])[0]
+  assert(btn.length > 0 && !btn.includes('disabled'), `F10 截断且后端 stagedCount>0 时提交按钮必须可用: ${btn}`)
+  assert(html.includes('已暂存 <!--[-->2') || html.includes('已暂存 2'), 'F10 头部/预览区展示后端精确已暂存数')
+  assert(!html.includes('暂存区为空'), 'F10 截断时不得误报暂存区为空')
+  assert(html.includes('超过 4MiB 已截断'), 'F10 截断提示仍在')
+
+  // 旧数据 / 测试 mock 缺少 stagedCount 字段时回退按 entries 统计
+  const legacy = await renderWith((s) => {
+    s.worktreeChanges = { entries: [change('a.txt', 'M', ' '), change('b.txt', ' ', 'M')], truncated: false, headUnborn: false }
+  })
+  assert(legacy.store.stagedCount === 1, `F10 stagedCount 缺失时回退按 entries 统计应为 1，实际 ${legacy.store.stagedCount}`)
+}
 
 // ---------------- 汇总 ----------------
 if (failures.length) {

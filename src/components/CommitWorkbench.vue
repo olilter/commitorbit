@@ -54,7 +54,7 @@
           :disabled="busy"
           :title="isStaged(e) ? '取消暂存该文件（保留工作区内容）' : '暂存该文件'"
           :aria-label="'暂存 ' + e.path"
-          @change="store.toggleStage(e.path)"
+          @change="onToggle(e, $event)"
         />
         <span class="cw-badge" :class="'cw-tone-' + tone(e)">{{ statusText(e) }}</span>
         <span class="cw-path mono" :title="e.oldPath ? e.oldPath + ' → ' + e.path : e.path">
@@ -219,6 +219,18 @@ function onPickSubject(ev: Event) {
 function onCtrlEnter() {
   if (!canCommit.value) return
   void store.submitCommit()
+}
+
+/**
+ * 复选框变更（R9-2）：浏览器点击时已先原生翻转 el.checked，而 Vue 只在动态 prop 值变化时才 patch
+ * （失败时 isStaged(e) 不变 → checked prop 不会被回写）。因此在 toggleStage 结束后按 store 当前
+ * 真实状态显式回写勾选态：后端失败时勾选框回到原状，成功后与后端返回的新列表保持一致。
+ */
+async function onToggle(e: WorktreeChange, ev: Event) {
+  const el = ev.target as HTMLInputElement
+  await store.toggleStage(e.path)
+  const cur = store.worktreeChanges?.entries.find(x => x.path === e.path)
+  el.checked = cur ? isStaged(cur) : false
 }
 </script>
 
