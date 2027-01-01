@@ -4,6 +4,7 @@
   "version": "0.1.0",
   "type": "module",
   "scripts": {
+    "gen:icons": "node scripts/gen-icons.mjs",
     "dev": "vite",
     "build": "vue-tsc --noEmit && vite build",
     "preview": "vite preview",
@@ -15,7 +16,6 @@
     "test:m5": "node --experimental-strip-types scripts/test-m5.mjs",
     "test:gui-perf": "node scripts/gui-perf.mjs",
     "test:regression": "node --experimental-strip-types scripts/test-regression.mjs",
-    "icons": "node scripts/gen-icon.mjs",
     "exe:debug": "tauri build --debug --no-bundle",
     "exe:release": "tauri build --no-bundle",
     "exe:export": "node scripts/export-exe.mjs",
