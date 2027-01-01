@@ -11,6 +11,7 @@
     "tauri": "tauri",
     "typecheck": "vue-tsc --noEmit",
     "test:layout": "node --experimental-strip-types scripts/bench-layout.mjs",
+    "test:palette": "node --experimental-strip-types scripts/check-palette.mjs",
     "test:m2": "node --experimental-strip-types scripts/test-m2.mjs",
     "test:m4": "node --experimental-strip-types scripts/test-m4.mjs",
     "test:m5": "node --experimental-strip-types scripts/test-m5.mjs",
