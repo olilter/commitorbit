@@ -14,8 +14,10 @@ export type Orientation = 'orbit' | 'compact'
  *   `SAFE_COLOR_DIST`；挑色靠"与左右近邻比较"而非"全局两两可辨"来避开近色对。
  * - 全部色位对 `#0d0f14` 画布底色对比度 ≥ 5.0:1（最低 `#488d93` 5.03:1）。
  *
- * 已知边界：新开泳道挑色时只看当前已占用的槽位，若相邻槽位稍后才出现则看不到它，
- * 极端多分支仓库仍可能出现同色相邻（要根治需让挑色记住最近若干行每条泳道实际用过的颜色）。
+ * 已知边界曾是一个待根治问题（见下方 `recentMinColorDist`）：新开泳道挑色时只看当前已占用的槽位，
+ * 若相邻槽位刚被释放（槽位为空但节点仍画在前几行）或稍后才出现则看不到它。现已通过回扫最近
+ * `RECENT_ROWS` 行的已画节点补齐邻居集合，`test:palette` 的「章鱼形态」与「快建快并」形态均为
+ * 0 撞色断言。
  */
 export const PALETTE = [
   '#2bb8a8', // 孔雀青（主线）
@@ -75,6 +77,11 @@ const NEAR_WINDOW = 3
 const SAFE_COLOR_DIST = 10
 /** 本泳道上次用过的颜色可获得的小幅加分，让复用泳道倾向保持原色。 */
 const LANE_KEEP_BONUS = 8
+/**
+ * 挑色回扫最近多少行的已画节点。验收判据是「±3 泳道、±3 行内色差 < 8 算撞色」，
+ * 回扫 4 行（含 1 行余量）即可覆盖；节点按 index 递增生成，冲突对中"后出现的那个"总能回扫到前者。
+ */
+const RECENT_ROWS = 4
 
 export interface LayoutNode {
   index: number
@@ -220,16 +227,40 @@ function nearMinColorDist(state: LayoutState, lane: number, ci: number): number 
 }
 
 /**
+ * 最近 RECENT_ROWS 行内、泳道距离 ≤ NEAR_WINDOW 的已画节点颜色的最小色差。
+ * 槽位在分支到根 / 并入时会被释放为 null，但那些节点仍在屏上（就在前几行、相邻泳道内），
+ * 只看已占用槽位会漏掉它们 → 新分支复用空槽时撞色。这里回扫已画节点补齐邻居集合。
+ * 返回 Infinity 表示最近窗口内没有邻居节点。
+ */
+function recentMinColorDist(state: LayoutState, row: number, lane: number, ci: number): number {
+  let minD = Infinity
+  const nodes = state.nodes
+  const from = row - RECENT_ROWS
+  for (let j = from > 0 ? from : 0; j < row; j++) {
+    const n = nodes[j]
+    if (!n || n.virtual) continue
+    const dl = n.lane - lane
+    if (dl > NEAR_WINDOW || dl < -NEAR_WINDOW) continue
+    const v = DIST_MATRIX[ci * PALETTE_SIZE + n.colorIdx]
+    if (v < minD) minD = v
+  }
+  return minD
+}
+
+/**
  * 为新开的泳道挑颜色：优先保证与左右近邻泳道颜色可辨，其次避免主线色与冷门色扎堆。
  *
  * - 下标 0（主线青）永不分给非主线泳道，避免"分支长得像主干"。
  * - `prefer` 是优先沿用的颜色（merge 父提交继承子节点颜色、本泳道上次的颜色）；
- *   只有当它会与近邻撞色时才重新挑选，因此无冲突时配色与旧行为一致。
+ *   只有当它既与已占用槽位、又与最近几行已画节点都不撞色时才直接沿用。
+ * - `row` 是当前提交的 index，用于回扫最近 `RECENT_ROWS` 行的已画节点（覆盖槽位刚释放的情形）。
  * - 评分先看"与邻居的最小色差"（封顶 SAFE_COLOR_DIST），再减去已用次数、加上沿用加分。
  */
-function pickLaneColor(state: LayoutState, lane: number, prefer: number | null): number {
+function pickLaneColor(state: LayoutState, lane: number, prefer: number | null, row: number): number {
   const use = state.colorUse
-  if (prefer !== null && prefer !== 0 && nearMinColorDist(state, lane, prefer) >= SAFE_COLOR_DIST) {
+  if (prefer !== null && prefer !== 0 &&
+      nearMinColorDist(state, lane, prefer) >= SAFE_COLOR_DIST &&
+      recentMinColorDist(state, row, lane, prefer) >= SAFE_COLOR_DIST) {
     use[prefer] = (use[prefer] ?? 0) + 1
     state.laneLastColor[lane] = prefer
     state.colorSeq++
@@ -239,7 +270,9 @@ function pickLaneColor(state: LayoutState, lane: number, prefer: number | null):
   let best = 1
   let bestScore = -Infinity
   for (let ci = 1; ci < PALETTE_SIZE; ci++) {
-    let minD = nearMinColorDist(state, lane, ci)
+    const slotD = nearMinColorDist(state, lane, ci)
+    const recentD = recentMinColorDist(state, row, lane, ci)
+    let minD = slotD < recentD ? slotD : recentD
     if (minD > SAFE_COLOR_DIST) minD = SAFE_COLOR_DIST
     const score = minD * 100 - use[ci] * 1.5 + (prev === ci ? LANE_KEEP_BONUS : 0)
     if (score > bestScore) {
@@ -380,7 +413,7 @@ export function appendLayout(
       setLaneSlot(state, lane, { sha: c.sha, colorIdx })
     } else {
       lane = pickFreeForNew(1)
-      colorIdx = lane === state.mainLane ? 0 : pickLaneColor(state, lane, null)
+      colorIdx = lane === state.mainLane ? 0 : pickLaneColor(state, lane, null, i)
       setLaneSlot(state, lane, { sha: c.sha, colorIdx })
     }
 
@@ -425,7 +458,7 @@ export function appendLayout(
         if (targetLane === -1 && p === 0) targetLane = lane
         else if (targetLane === -1) {
           targetLane = pickFreeLane(lanes, lane + p)
-          const nextColor = pickLaneColor(state, targetLane, colorIdx)
+          const nextColor = pickLaneColor(state, targetLane, colorIdx, i)
           setLaneSlot(state, targetLane, { sha: ps, colorIdx: nextColor })
         }
         if (targetLane > state.maxLane) state.maxLane = targetLane

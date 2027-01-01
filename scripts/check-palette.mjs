@@ -260,10 +260,19 @@ console.log('\n=== 5. 增量刷新（前插 6 个提交，带 laneHints） ===')
   check(laneChanged === 0 && colorChanged === 0, '旧节点泳道 / 颜色零变化', `lane 变化 ${laneChanged}，颜色变化 ${colorChanged}`)
 }
 
-console.log('\n=== 6. 章鱼形态（只报告，不断言：挑色算法的已知边界） ===')
+console.log('\n=== 6. 章鱼形态与快建快并（断言：极端多分支仓库也必须零撞色） ===')
+// 章鱼形态（多条并发分支长期共存）与「快建快并」（提交周期短、槽位频繁释放与复用）。
+// 后者曾暴露旧算法的同色相邻边界：新开槽挑色时刚释放的槽位是 null，看不到前几行仍在屏上的节点；
+// 修复后由 recentMinColorDist 回扫最近 RECENT_ROWS 行补齐邻居集合，这里改为断言防退化。
 for (const shape of [
-  { name: '8 条并发分支', rounds: 3000, maxOpen: 8 },
-  { name: '16 条并发分支', rounds: 2000, maxOpen: 16 }
+  { name: '章鱼·8 条并发分支', rounds: 3000, maxOpen: 8, branchP: 0.22, mergeP: 0.5, len: 2 },
+  { name: '章鱼·16 条并发分支', rounds: 2000, maxOpen: 16, branchP: 0.22, mergeP: 0.5, len: 2 },
+  { name: '快建快并·8 并发 branchP.22 mergeP.1 len1', rounds: 2000, maxOpen: 8, branchP: 0.22, mergeP: 0.1, len: 1 },
+  { name: '快建快并·8 并发 branchP.22 mergeP.1 len2', rounds: 2000, maxOpen: 8, branchP: 0.22, mergeP: 0.1, len: 2 },
+  { name: '快建快并·8 并发 branchP.4 mergeP.3 len5', rounds: 2000, maxOpen: 8, branchP: 0.4, mergeP: 0.3, len: 5 },
+  { name: '快建快并·24 并发 branchP.22 mergeP.1 len1', rounds: 2000, maxOpen: 24, branchP: 0.22, mergeP: 0.1, len: 1 },
+  { name: '快建快并·32 并发 branchP.22 mergeP.1 len5', rounds: 2000, maxOpen: 32, branchP: 0.22, mergeP: 0.1, len: 5 },
+  { name: '快建快并·32 并发 branchP.22 mergeP.3 len1', rounds: 2000, maxOpen: 32, branchP: 0.22, mergeP: 0.3, len: 1 }
 ]) {
   let badSeeds = 0
   let minD = Infinity
@@ -273,9 +282,8 @@ for (const shape of [
     if (m.bad) badSeeds++
     if (m.minD < minD) minD = m.minD
   }
-  console.log(`  · ${shape.name}：${badSeeds}/60 个种子出现同色相邻，最小相邻 ΔE ${minD.toFixed(1)}`)
+  check(badSeeds === 0, shape.name, `${badSeeds}/60 个种子出现同色相邻，最小相邻 ΔE ${minD.toFixed(1)}`)
 }
-console.log('  ℹ️ 根因：新开泳道挑色时只看当前已占用槽位，相邻槽位稍后才出现则看不到；根治需让挑色记住最近若干行每条泳道实际用过的颜色。')
 
 console.log('')
 if (failures.length) {
