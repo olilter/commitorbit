@@ -1,7 +1,7 @@
 # CommitOrbit（星轨）项目指令（AGENTS.md）
 
 > 本文件是本项目的持久上下文，AI 助手在新对话开始工作前**必须先完整阅读**。
-> 最后更新：2026-12-31（M1/M2/M3/M4 已交付；**M5 星轨内提交工作台已按 `docs/PLAN-M5-COMMIT.md` 落地**：工作区文件级状态、暂存/取消暂存、`commit -F -` 提交、可撤销提交（update-ref CAS），**第九轮复审指出的 R9-1~R9-6 已全部修复（`484eaf8`），第十轮独立复审已完全签收（R9-1~R9-6 全部关闭、0 个新增 P1/P2/P3，M5 关闭）**，Rust 单测 48 项、`test:m5` 145 断言全绿；GUI 拖动/缩放帧率实测与录屏已补齐（`scripts/gui-perf.mjs` / `npm run test:gui-perf`，见第四节 M5 小节「GUI 帧率实测」）。
+> 最后更新：2027-01-01（M1–M5 全部交付并关闭；本轮做**前端视觉与交互精修**：设计 token 收拢到 `src/styles.css`、统一线性图标组件 `src/components/Icon.vue`、应用图标重做并统一几何来源 `src/assets/brand.js` + `npm run gen:icons`、泳道配色改为邻居感知挑色并换掉与语义弧撞车的色位（`npm run test:palette` 校验）；旧 `scripts/gen-icon.mjs` 与 `npm run icons` 已删除，**改图标只跑 `npm run gen:icons`**。M5 状态：Rust 单测 48 项、`test:m5` 145 断言全绿，第九轮 R9-1~R9-6 已修复（`484eaf8`）、第十轮独立复审完全签收。详见第四节「2027-01-01 视觉精修」与第八节第 18 条。
 > 与用户交流使用中文；用户是本科生（Git 基础尚在系统学习中），涉及 Git 底层概念（如分支指针、merge-base、reflog、CAS update-ref）时多用类比与图示解释。
 > 动手改代码前先核对第八节「已踩过的坑」，避免重复犯错；下一步做什么直接看第十节「下一步路线图」与第十一节「开场白」。
 
@@ -64,6 +64,13 @@ npm run build
 # 10 万布局耗时（带性能回归阈值）/ 严格拓扑 / 追加 5 万老节点零位移验证（纯 Node，不需 Rust）
 npm run test:layout
 
+# 泳道调色板约束 + 邻居感知挑色校验（语义色距离 / 对比度 / 近色对 / 60 随机仓 + 增量刷新撞色与旧节点稳定性；纯 Node）
+# 改 src/core/layout.ts 的 PALETTE 或挑色逻辑后必须跑
+npm run test:palette
+
+# 从 src/assets/brand.js 的唯一几何来源重新生成全部图标（PNG / ICO / favicon.svg / 顶栏 brand-mark.svg）
+npm run gen:icons
+
 # M2 前插合并拓扑 / 虚拟节点 / 镜头补偿零位移 / laneHints / 横向星轨取景与 resize 相机锚定 / Diff hunk 解析（纯 Node）
 npm run test:m2
 
@@ -82,14 +89,24 @@ $env:Path = "$env:USERPROFILE\.cargo\bin;$env:Path"; cd src-tauri; cargo test --
 
 **修改完成后的最低验收标准**：
 1. `npm run build` 通过（内含 `vue-tsc --noEmit`）。
-2. `npm run test:layout`、`npm run test:m2`、`npm run test:m4`、`npm run test:regression`、`npm run test:m5` 通过（加固后实测：10 万布局约 200~230ms，拓扑违例 0，追加 5 万老节点位移 0；`bench-layout.mjs` 设有 2000ms / 3000ms 防退化阈值；gzip 后 JS 约 75.29 kB（M5 提交工作台后实测，以 `npm run build` 为准），Worker 分包约 11.21 kB）；GUI 侧可另跑 `npm run test:gui-perf`（真实 Release EXE + WebView2 CDP 拖动/缩放帧率实测与录屏，需桌面会话，产出 `docs/perf/gui-fps.json` 与 `docs/screenshots/gui-drag-zoom.gif`）。
-3. 涉及 Rust 改动时：`cargo test --lib` 通过（M5 后共 **48 项测试**，全部在 `std::env::temp_dir()` 自建仓或纯函数断言，不依赖 `E:\IDEA\codehub` 等固定路径；新增 M5 的 R1–R17、截断 `stagedCount` 单测与 IPC 往返断言，M5 性能探针为临时测试已移除；本机全量实测约 33~70 秒，取决于机器负载）。`cargo clippy --all-targets -- -D warnings` 必须 0 警告；存量历史代码尚未全仓 `cargo fmt`（避免无关格式化重排污染 diff）。
+2. `npm run test:layout`、`npm run test:m2`、`npm run test:m4`、`npm run test:regression`、`npm run test:m5` 通过（加固后实测：10 万布局约 200~230ms，拓扑违例 0，追加 5 万老节点位移 0；`bench-layout.mjs` 设有 2000ms / 3000ms 防退化阈值；gzip 后 JS 约 78.12 kB（2027-01-01 视觉精修后实测，以 `npm run build` 为准），Worker 分包约 11.21 kB）；GUI 侧可另跑 `npm run test:gui-perf`（真实 Release EXE + WebView2 CDP 拖动/缩放帧率实测与录屏，需桌面会话，产出 `docs/perf/gui-fps.json` 与 `docs/screenshots/gui-drag-zoom.gif`）。
+3. **改了 `src/core/layout.ts` 的 `PALETTE` 色值或挑色逻辑时，额外必须跑 `npm run test:palette`**（调色板与语义色距离、对比度、近色对数量、60 随机仓 + 增量刷新的相邻撞色与旧节点稳定性；章鱼形态只报告不断言，见第八节第 18 条）。
+4. 涉及 Rust 改动时：`cargo test --lib` 通过（M5 后共 **48 项测试**，全部在 `std::env::temp_dir()` 自建仓或纯函数断言，不依赖 `E:\IDEA\codehub` 等固定路径；新增 M5 的 R1–R17、截断 `stagedCount` 单测与 IPC 往返断言，M5 性能探针为临时测试已移除；本机全量实测约 33~70 秒，取决于机器负载）。`cargo clippy --all-targets -- -D warnings` 必须 0 警告；存量历史代码尚未全仓 `cargo fmt`（避免无关格式化重排污染 diff）。
 
 ---
 
-## 四、当前进度（截至 2026-12-31，M1/M2/M3/M4 全部完成）
+## 四、当前进度（截至 2027-01-01，M1–M5 全部完成；本轮做视觉精修与泳道配色）
 
-- **Git 基线提醒**：M2 基线为本地 commit `8af2088`，**M3 + M4 已在用户确认后合并提交为一个里程碑基线 commit**（紧跟在 `8af2088` 之后，本地 `main`，未 push），当前工作区干净。后续改动 AI 不要擅自 commit（需先问用户）；所有测试写操作全部在 `std::env::temp_dir()` 临时仓库执行，**严禁在 `E:\commitorbit` 或 `E:\IDEA\codehub` 真实仓库上跑测试性 checkout/branch/reset**。
+- **2027-01-01 视觉与交互精修（已落地并全绿）**：目标——清爽现代、去掉"网页 AI 味"、严格统一设计规范，不动后端逻辑。
+  - **设计 token 收拢**：`src/styles.css` 顶部 `:root` 成为全应用唯一颜色 / 圆角 / 间距 / 字号 / 阴影 / 动效来源（73 个变量）；按钮与输入框用 `:where()` 零特异性统一声明基座，组件只写变体；控件密度收敛为两级（顶栏/浮层 28px、面板内 24px）；深色细滚动条统一（含 Diff 横向滚动条）；`prefers-reduced-motion` 与 `:focus-visible` 全局生效。
+  - **可访问性修复**：`--text-muted` 由 `#64748b` 提亮到 `#7d8ba0`（原值在卡片底 `#151924` 上仅 3.69:1、控件底 `#1b2130` 上 3.38:1，低于正文 4.5:1；新值在各层背景为 4.65~5.69:1）。
+  - **图标体系统一**：新增 `src/components/Icon.vue`（24×24 viewBox、线性、`currentColor`、默认线宽 1.7，共 27 个图标），替换全部字符字形图标（`✕ ▾ ▸ ⇄ ↩ ● +`）。
+  - **顶栏与布局层级**：顶栏按「仓库 / 同步 / 引用 / 视图」分组，只保留「打开仓库」一个填充型主操作，「监听中」「已加宽」改为描边型开关态；状态条改左状态右读数并溢出省略；右栏分节与卡片间距统一；窄窗口（1180px / 1200px 断点）隐藏次要提示、修复 HUD 与图例互相遮挡。
+  - **应用图标重做**：`src/assets/brand.js` 是图标几何的**唯一真实来源**（32×32 设计网格：圆角画板 + 透明留白 + 描边 + 青色星轨 + 琥珀卫星节点；16/24px 用简化版），`scripts/gen-icons.mjs`（零依赖，自带 5×5 超采样抗锯齿与 PNG/ICO 编码）从它生成 `src-tauri/icons/{16,24,32,48,64,128,256}.png` + `icon.png` + 多档 `icon.ico`（16/24/32/48/64/256）+ `public/favicon.svg` + 顶栏 `src/assets/brand-mark.svg`。`tauri.conf.json` 的 `bundle.icon` 已扩到全部档位。**改图标只改 `brand.js` 后跑 `npm run gen:icons`**；旧 `scripts/gen-icon.mjs` 与 `npm run icons` 已删除（它会用旧几何覆盖新图标）。
+  - **泳道配色（邻居感知挑色 + 换色）**：`src/core/layout.ts` 的颜色分配由全局计数器 `colorSeq++ % PALETTE.length` 改为 `pickLaneColor(state, lane, prefer)`——看左右各 3 条泳道、用模块级 `Float32Array` 预计算 OKLab 距离矩阵、禁止主线色下标 0 分给非主线泳道、优先继承（merge 父继承子色 / 泳道沿用旧色）但撞色时重挑，并平衡颜色使用次数。`PALETTE` 换掉 10 个与画布语义弧撞车的色位（保留 idx 0/1/5/11）。**验收用 `npm run test:palette`**（见第三节与第八节第 18 条）。
+  - **回归**：`npm run build`（gzip JS 78.12 kB）、`test:layout`（15 万节点约 233~241ms、拓扑违例 0、追加 5 万位移 0）、`test:palette`、`test:m2`、`test:m4`(11)、`test:regression`、`test:m5`(145 断言) 全绿；Release EXE 已重建。
+  - **本轮未做**：浅色主题（仍只有深色一套，`GraphRenderer.ts` 里还有画布硬编码颜色）；挑色算法在极端多分支仓库的已知边界（见第八节第 18 条）。
+- **Git 基线提醒**：M2 基线为本地 commit `8af2088`，**M3 + M4 已在用户确认后合并提交为一个里程碑基线 commit**（紧跟在 `8af2088` 之后，本地 `main`，未 push）。后续改动 AI 不要擅自 commit（需先问用户）；所有测试写操作全部在 `std::env::temp_dir()` 临时仓库执行，**严禁在 `E:\commitorbit` 或 `E:\IDEA\codehub` 真实仓库上跑测试性 checkout/branch/reset**。
 - **M1 已完成**：gix 拓扑遍历与 offset 分页、三层 Canvas + 标签池、双方向布局、拖拽排布、Hover 高亮、单/双选与关系弧管线。
 - **M2 已全部完成并实测通过（build / test:layout / test:m2 / cargo test 6 项 / exe:debug 打包全绿）**：
   - **M2-A `.git` 实时监听自动生长**：`watcher.rs` 只监听当前打开的 `.git`（过滤 `objects`/`logs`/`hooks`/`*.lock`/`gc.log`），350ms 静默防抖 + 1.6s 上限合并，后台线程 `app.emit("repo-changed", { path, gitDir })`；`refresh_repository` 后台重建会话并返回 `added` 差集与 `historyRewritten`；前端 `performRefresh` 前插新提交并用 `laneHints` + 共享 `offsets` Map + `compensateShift` 保证旧节点屏幕坐标不动、拖拽不丢。顶栏可暂停/恢复监听、立即同步。
@@ -122,7 +139,8 @@ $env:Path = "$env:USERPROFILE\.cargo\bin;$env:Path"; cd src-tauri; cargo test --
 E:\commitorbit\
 ├── index.html / vite.config.ts / tsconfig.json / package.json
 ├── scripts/
-│   ├── gen-icon.mjs           # 纯 Node zlib 生成图标（改图标跑 npm run icons，勿用 PowerShell Add-Type）
+│   ├── gen-icons.mjs          # 零依赖图标生成器：从 src/assets/brand.js 唯一几何来源生成全部 PNG/ICO/favicon.svg/brand-mark.svg（改图标跑 npm run gen:icons；旧 gen-icon.mjs 与 npm run icons 已删除）
+│   ├── check-palette.mjs      # 泳道调色板约束 + 邻居感知挑色校验（npm run test:palette）：语义色距离 / 对比度 / 近色对 / 60 随机仓 + 增量刷新撞色与旧节点稳定性
 │   ├── bench-layout.mjs       # 10 万布局性能与不变量测试脚本（npm run test:layout）
 │   ├── gui-perf.mjs           # GUI 拖动/缩放帧率实测与录屏（npm run test:gui-perf）：Release EXE + WebView2 CDP + fast-import 夹具，产出 docs/perf/gui-fps.json、docs/screenshots/gui-drag-zoom.gif
 │   ├── export-exe.mjs         # 把已打包的 Release EXE 导出到 release/CommitOrbit.exe（npm run exe:export），加 --desktop 另复制一份到桌面（exe:export:desktop）；只复制不编译
@@ -146,9 +164,12 @@ E:\commitorbit\
 │       └── ipc_tests.rs       # #[cfg(test)] Tauri mock runtime 的 IPC + 监听事件 + M3/M4 端到端测试
 └── src/
     ├── main.ts / App.vue / styles.css / env.d.ts
+    ├── assets/
+    │   ├── brand.js            # 品牌标识几何的唯一真实来源（32×32 设计网格；scripts/gen-icons.mjs 读它生成全部图标）
+    │   └── brand-mark.svg      # 顶栏 logo（由 gen-icons.mjs 生成，与 PNG/ICO/favicon 同一份几何，App.vue 用 <img> 引用）
     ├── core/
     │   ├── types.ts           # 与 Rust 对应的 TS 接口（camelCase）+ RelationLink / DiffResult 等
-    │   ├── layout.ts          # 泳道布局引擎（appendLayout 支持 virtual 节点、laneHints 与 laneIndex 索引）
+    │   ├── layout.ts          # 泳道布局引擎（appendLayout 支持 virtual 节点、laneHints 与 laneIndex 索引）+ PALETTE 与邻居感知挑色 pickLaneColor / laneColorDist / DIST_MATRIX
     │   ├── refresh.ts         # WORKTREE_SHA、虚拟提交合成、composeDisplayCommits、buildLaneHints 等纯函数
     │   ├── diff.ts            # parseUnifiedHunks 纯函数解析 hunk / 双行号
     │   ├── conflict.ts        # M4-B 纯函数 extractEditGroups + analyzeConflictOverlap（包络扫描线+预算降级）
@@ -162,6 +183,7 @@ E:\commitorbit\
     ├── services/git.ts        # Tauri invoke + listen('repo-changed') 封装 + isTauriRuntime()
     ├── stores/graph.ts        # Pinia store（shallowRef + markRaw，监听订阅、Diff 请求竞态序号保护）
     └── components/
+        ├── Icon.vue           # 全应用统一线性图标（24×24 viewBox、currentColor、默认线宽 1.7，27 个图标；禁用字符字形当图标）
         ├── CommitGraph.vue    # 画布挂载、指针事件、自动翻页、消费 pendingShift 镜头补偿
         ├── DiffViewer.vue     # 原生行级 Diff 组件（支持 compact 紧凑、区间高亮与 jumpTarget 跳转；无 Element Plus）
         ├── BranchPanel.vue    # M3-A 顶栏分支/标签面板（本地分支列表切换、新建分支/tag、游离 HEAD 检出）
@@ -221,6 +243,11 @@ E:\commitorbit\
   2. `appendLayout(st, commitsSlice, refList, defBranch, hints?)` —— 翻页场景**只追加新真实切片**，老节点位置严格不变；`c.virtual` 节点走独立分支（lane 0 或 1..3 轮换、**不读写 `lanes` 状态机**）；可选第 5 参 `hints`（`Map<sha, {lane, colorIdx}>`）用于前插重建时保持旧节点泳道与颜色。
   3. `computeMainChain(st, commitMap, defBranch, refList)` —— 计算主线颜色归属。
   4. `applyOffsets(st, offsets)` —— 叠加用户手动拖拽的 `{dx, dy}` 偏移。
+- **泳道配色（2027-01-01 改造，勿回退成全局计数器）**：
+  - `PALETTE` 下标 0 是主线孔雀青，也是画布 `REL_COLORS.open`；**下标 0 永不分给非主线泳道**。
+  - 挑色走 `pickLaneColor(state, lane, prefer)`：看左右各 `NEAR_WINDOW = 3` 条**当前已占用**泳道，用模块级 `DIST_MATRIX`（`Float32Array`，两两 OKLab 色差，模块加载时算一次）取与邻居的最小色差；`prefer`（merge 父继承子色 / 泳道沿用旧色）只要不撞色（≥ `SAFE_COLOR_DIST = 10`）就直接沿用，否则按「邻居最小色差（封顶 10）×100 − 已用次数 ×1.5 + 沿用本泳道旧色 8」重新挑。`LayoutState` 因此新增 `colorUse: number[]` 与 `laneLastColor: number[]`。
+  - 导出 `laneColorDist(a, b)`（OKLab ΔE×100）供校验脚本使用；**热路径必须查 `DIST_MATRIX`，不要实时算 OKLab**（实测实时算会让 15 万提交布局从 ~345ms 涨到 ~1537ms）。
+  - 已知边界与校验方式见第八节第 18 条。
 - `GraphRenderer` 通过 `setLayout(layoutState, links, resetCam)`、`setInteraction(...)`、`requestRender()` 等驱动重绘；具体签名改动前直接读 `src/render/GraphRenderer.ts` 顶部 `RendererCallbacks` 与公开方法。
 
 ---
@@ -244,6 +271,17 @@ E:\commitorbit\
 - **风格铁律**：Linear / Vercel 式克制专业线框风。**严禁加回星空背景、星云、流星、流光、霓虹发光、闪烁动画**（用户在 CodeHub 曾明确否决并回退宇宙主题扩展）。「星轨 / CommitOrbit」只是品牌命名与几何弧线意象，画面上不要画星空贴图。
 - **交互直觉**：看着能点的元素必须真的能点；按钮/拖拽有明确 hover 反馈；自由拖拽阈值建议保持 4px 以上再捕获指针（避免吞 click）。
 - **包体积意识**：为保持轻量快速，优先手写简洁的原生 HTML/CSS 组件或按需小工具；不要默认引入 Element Plus 全家桶（这也是移植 CodeHub `DiffViewer.vue` 时不能直接整文件照搬的原因，见下）。
+- **设计 token 单一来源（2027-01-01 视觉精修后新增，务必遵守）**：
+  - `src/styles.css` 顶部的 `:root` 是全应用唯一的颜色 / 圆角 / 间距 / 字号 / 阴影 / 动效来源；组件 scoped 样式里**不要再写裸色值、裸圆角、裸 px 间距**，一律用 `var(--bg-card)` / `var(--r-sm)` / `var(--sp-3)` / `var(--fs-md)` 等变量。
+  - 控件基座用 `:where()` 零特异性统一声明（按钮 `.tb-btn/.mini-btn/.bp-btn/.cw-btn/.cw-mini/.pc-btn/.dc-btn/.fc-btn/.dv-mini/.seg-btn/.pill-btn`，输入框 `.repo-input/.pre-select/.bp-input/.cw-subject/.cw-msg`），组件里只写**变体**（`.accent` 主操作 / `.on` 开关已开启 / `.active` 下拉展开 / `.danger` / `.icon-only`）；改按钮或输入框的公共观感只改 `styles.css`，不要在组件里各写一份。
+  - 密度只有两级：顶栏 / 浮层 `--h-control` 28px，面板内 `--h-compact` 24px。
+  - 图标统一用 `src/components/Icon.vue`（24 viewBox、线性、`currentColor`、默认线宽 1.7），**禁止再用 ✕ ▾ ▸ ⇄ ↩ ● 这类字符字形当图标**；新增图标在 `ICONS` 里补 path 描述即可。
+  - `scripts/test-m5.mjs` 用正则依赖 `class="cw-btn cw-commit-btn"`、`class="cw-row`、`cw-badge`、`cw-error`、`<datalist id="cw-subject-list"` 以及「全部暂存 / 全部取消暂存 / 提交」三个按钮**纯文本内容**（`[^<]*<\/button>`），改 `CommitWorkbench.vue` 时不要给这些元素加子元素或改类名顺序。
+- **品牌标识单一来源（2027-01-01 应用图标重做后新增）**：
+  - `src/assets/brand.js` 是图标几何的唯一真实来源（32×32 设计网格：圆角画板 + 四周透明留白 + 1px 描边 + 青色倾斜星轨 + 中心节点 + 琥珀卫星节点；16/24px 用 `SIMPLIFIED` 简化版）。改图标**只改这里**，然后跑 `npm run gen:icons`。
+  - `scripts/gen-icons.mjs` 零依赖（自带 5×5 超采样抗锯齿与 PNG/ICO 编码）生成 `src-tauri/icons/{16,24,32,48,64,128,256}.png` + `icon.png` + 多档 `icon.ico`（16/24/32/48/64/256）+ `public/favicon.svg` + 顶栏 `src/assets/brand-mark.svg`；`tauri.conf.json` 的 `bundle.icon` 已覆盖全部档位。
+  - **不要手改任何 PNG / ICO / SVG 产物**，也不要加回旧 `gen-icon.mjs` / `npm run icons`（会用旧几何覆盖新图标）。
+- **泳道配色与语义弧的关系（2027-01-01 换色后）**：`PALETTE` 非主线色位与画布 6 个语义色（评审琥珀、冲突红、可干净合并绿、未提交青、共同祖先白、主线青）的 OKLab 色差均 ≥ 12，避免「分支线长得像预检弧」；语义弧另有线型区分（clean 实线 / conflict 短虚线）。改色值前先跑 `npm run test:palette`，细节与已知边界见第八节第 18 条。
 
 ---
 
@@ -324,6 +362,19 @@ E:\commitorbit\
     - **Windows 实测要点**：`git rm -r --cached -q -- .` 在空 index 会以 128 报 `pathspec '.' did not match any files`（unborn 全部取消暂存必须容忍）；`git commit -F -` 对 `-F` 默认 cleanup=whitespace，多行正文逐字保留；Git for Windows 会直接执行 `.git/hooks/pre-commit`（无需 chmod +x，测试已实证）；`git update-ref -d refs/heads/<当前分支> <oid>` 允许删除当前分支并回到 unborn；`git diff --cached --quiet` 在 unborn HEAD 下可正常工作（有暂存返回 1、无返回 0）。
     - **前端提交工作台契约**：`worktreeChanges` 只在选中 `UNCOMMITTED`（或写操作后）加载，选中真实提交不触发 `get_worktree_changes`；勾选暂存是**非乐观更新**（以后端返回的 `changes` 覆盖，失败保持原状并展示 `commitError`）；`commitMessage` 草稿按仓库路径存 `commitDrafts`（Map，非响应式），`performRefresh` 不清空，切仓库才换草稿；提交成功清空草稿、写 `opsNotice`/`commitNotice`（含短 sha + subject）、走现有前缀增量刷新并保留 `UNCOMMITTED` 选区；失败保留草稿与暂存态且**不触发刷新**（避免选区跳变）；`commitBusy`/`opsBusy` 在入口同步置位，连点只发一次请求；文件列表最多渲染 200 行（`COMMIT_MAX_ROWS`）并提示「还有 N 项未显示」；`App.vue` 中 `mode !== 'local'` 只渲染只读 Diff，不渲染提交入口。
     - **测试脚本注意**：`scripts/test-m5.mjs` 复用 `@vue/compiler-sfc`（`compileScript` inlineTemplate）+ `vue/server-renderer` 在 Node 内 SSR 真实 `CommitWorkbench.vue`（esbuild 自定义 `.vue` 插件），修改 store 新增的 `services/git` 导入时须同步更新 `scripts/test-regression.mjs` 与 `scripts/test-m5.mjs` 的 `GIT_EXPORTS` 列表，否则 esbuild 打包报缺导出。
+18. **2027-01-01 视觉精修与泳道配色实测坑点（改 `styles.css` / `Icon.vue` / `brand.js` / `layout.ts` 前必读）**：
+    - **泳道配色的目标不是"14 色全局两两可辨"**：sRGB 里放不下 14 个两两 ΔE ≥ 10 的颜色（带语义色约束时直接无解）。真正目标是「空间上相邻且屏幕位置接近的泳道不撞色」，即局部图着色。任何试图重排 `PALETTE` 让全局两两更远的方案，实测都比原版更差（人工收敛最小 ΔE 只到 8.2，算法替换只到 8.0，原版 11.5）。
+    - **`PALETTE` 换过 10 个色位**（保留 idx 0/1/5/11）：改前**不是 3 处而是 10 个色位**与画布语义色撞车，最狠的是 `#5bc48a` vs 可干净合并绿 `#34d399`（ΔE 4.1，几乎同色）与 `#d97762` vs 冲突红 `#f87171`（6.0），另有 3 个色位撞主线青（8.1~8.4）。突破口是**彩度差**而非色相：语义色普遍高彩度高明度，泳道色偏灰。现值与 6 个语义色的最小 ΔE 为 12.0~21.7，最低对比度 5.03:1。
+    - **调色板内部仍有两对近色**（`#6b8fd6` vs `#9386c4` ΔE 5.8、`#6b8fd6` vs `#8fa3ff` ΔE 9.0），**不是**任意两色都 ≥ `SAFE_COLOR_DIST`。挑色靠"与左右近邻比较"避开它们；写注释或文档时不要声称"内部两两 ≥ 10"。
+    - **挑色算法的已知边界（换调色板治不了根）**：新开泳道挑色时只看 `state.lanes` **当前已占用**的槽位，若相邻槽位此刻还是空的、稍后才出现，挑色看不到它，等它出现时已无法回溯。300 种子 × 7 形态压测里仍有少量同色相邻（旧调色板 27~64/300，本轮调色板 5~8/300）。根治要改算法（例如记住最近 N 行各泳道实际用过的颜色），本轮只换色值未动算法。`npm run test:palette` 对章鱼形态**只报告不断言**。
+    - **探针必须自建、不能引用 `.workbuddy/`**：`.workbuddy/` 已被 `.gitignore` 忽略，代码注释与项目文档里**不要引用其中的脚本文件名**（否则后人找不到）。可复现的校验已固化为入库的 `scripts/check-palette.mjs` / `npm run test:palette`。
+    - **探针生成器必须产出「子先父后」**：`appendLayout` 要求子提交在父提交之前，生成器若产出「父先子后」会退化成上万条泳道（实测 1 万提交产生 12493 条），所有指标都失真——写布局探针先确认顺序。
+    - **"泳道颜色突变"要按第一父链统计**：把"泳道槽位被新分支复用"算作缺陷是错的（那是正常复用）；只统计同一分支链中途变色，实测为 0。
+    - **图标只有一个几何来源**：改图标只改 `src/assets/brand.js` 后跑 `npm run gen:icons`，不要手改任何 PNG / ICO / `favicon.svg` / `brand-mark.svg`。**旧 `scripts/gen-icon.mjs` 与 `npm run icons` 已删除**——它会用旧几何覆盖新图标（生成器曾因把 `satellitePoint()` 返回的 `{x,y}` 当完整节点读 `r`/`halo` 得到 `undefined`，导致琥珀卫星节点画不出来；现已改用 `resolve(simplified).satellite`）。
+    - **图标 PNG 必须留透明边距**：旧图标四角 alpha=255、边缘无过渡，在深色任务栏上近乎隐形、浅色任务栏上像黑色方块；新图标有圆角画板 + 四周透明留白 + 1px 描边，16/24px 用简化版（不含卫星节点）。
+    - **设计 token 只能写在 `src/styles.css`**：组件 scoped 样式里不要再写裸色值 / 裸圆角 / 裸 px 间距（详见第七节）。`--text-muted` 的提亮是可访问性修复，不要改回 `#64748b`。
+    - **UI 验证截图走 WebView2 CDP**：先轮询 `location.href` 到 `tauri://` 再写 `localStorage`（在 `about:blank` 上写会抛 SecurityError）；连续跑测试后先清残留 `msedgewebview2.exe` / `commitorbit.exe`，必要时换 CDP 端口。
+    - **`.miora` 画布文件不入库**：`前端视觉与交互美化规范.miora` 是二进制画布，内部引用 `.workbuddy/tmp/` 下的临时截图（已被忽略），提交后是坏引用，留在工作区即可。
 
 ---
 
@@ -417,8 +468,8 @@ E:\commitorbit\
 
 ## 十一、新对话建议开场白（后续继续迭代时用户可直接复制发给新对话）
 
-> 工作区请定位到独立项目 `E:\commitorbit`（CommitOrbit 星轨，不是 CodeHub）。请先阅读 `E:\commitorbit\AGENTS.md` 和 `README.md` 了解 M1–M4 现状、四条性能底线和环境坑点（跑 cargo 前先加 `%USERPROFILE%\.cargo\bin` 到 PATH，cargo 串行执行）。
+> 工作区请定位到独立项目 `E:\commitorbit`（CommitOrbit 星轨，不是 CodeHub）。请先阅读 `E:\commitorbit\AGENTS.md` 和 `README.md` 了解 M1–M5 现状、四条性能底线和环境坑点（跑 cargo 前先加 `%USERPROFILE%\.cargo\bin` 到 PATH，cargo 串行执行）。
 >
-> CommitOrbit 的 M1、M2、M3、M4（含纯本地分叉归因与冲突行区间重叠归因）已全部完成并验收通过，M3+M4 已合并提交为本地干净基线 commit（未 push）。接下来我想做：<在这里填写新需求或 AGENTS.md 第十节的非阻塞优化项>。
+> CommitOrbit 的 M1–M5 已全部完成并验收通过（M5 提交工作台已关闭，第十轮复审签收）。2027-01-01 另做了一轮前端视觉与交互精修：设计 token 统一到 `src/styles.css`、统一线性图标 `Icon.vue`、应用图标重做（`brand.js` + `npm run gen:icons`）、泳道配色改为邻居感知挑色并换掉与语义弧撞车的色位（`npm run test:palette` 校验）。接下来我想做：<在这里填写新需求，或从「浅色主题」「修挑色算法在极端多分支仓库的同色相邻边界」里选一个>。
 >
-> 注意：原「连接 CodeHub 云端」和「接入 Ollama 大模型」已明确废弃，严禁加回。不要修改 `E:\IDEA\codehub` 的代码，不要引入 Element Plus、`git2` 或星空装饰。
+> 注意：原「连接 CodeHub 云端」和「接入 Ollama 大模型」已明确废弃，严禁加回。不要修改 `E:\IDEA\codehub` 的代码，不要引入 Element Plus、`git2` 或星空装饰。改图标只改 `src/assets/brand.js` 后跑 `npm run gen:icons`；改 `PALETTE` 或挑色逻辑必须跑 `npm run test:palette`。

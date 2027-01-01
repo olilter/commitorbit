@@ -40,6 +40,46 @@
 | Release 打包 | `npm run exe:release` | ✅ 通过 | 产出 `src-tauri/target/release/commitorbit.exe`（**14,325,760 字节**，**17:27 首次构建、19:09 实测修复后重建**，内嵌前端 dist；均满足「EXE 晚于最后一次源码改动」证据链，R9-6） |
 | 独立前端断言 | 真实 `src/stores/graph.ts`（仅 mock `services/git`）+ 真实 `PrecheckList.vue` SSR（R8 历史记录） | ✅ 通过 | 26/26 PASS（store 13 + SSR 13） |
 
+> 上表为 M5 交付基线（`901ef19`）的实测记录。**2027-01-01 视觉精修后的最新实测见下节「二之二」**（本轮未改动 Rust 与 IPC，生产构建 gzip 由 75.29 kB 变为 78.12 kB）。
+
+---
+
+## 二之二、2027-01-01 视觉精修与泳道配色验收
+
+本轮只改前端（设计 token、图标体系、应用图标、泳道配色），**未改 Rust / IPC / 后端逻辑**。
+
+| 检查项 | 命令 / 手段 | 结果 | 关键数据 |
+|---|---|---|---|
+| 类型检查 + 生产构建 | `npm run build` | ✅ 通过 | `index-*.js` 215.93 kB → gzip **78.12 kB**；`conflict.worker` gzip 11.21 kB；CSS gzip 8.39 kB |
+| 布局基准 | `npm run test:layout` | ✅ 通过 | count=150,000，layoutMs≈233~241；追加 5 万≈387~392ms；拓扑违例 0；老节点位移 0；maxLane=16（挑色改造后与基线同量级） |
+| **调色板与挑色校验** | `npm run test:palette` | ✅ 通过 | 见下方明细 |
+| M2 回归 | `npm run test:m2` | ✅ 通过 | `ok:true`，9 组（含 lane-hints、zero-screen-shift、branch-switch-lanes） |
+| M4 回归 | `npm run test:m4` | ✅ 通过 | `ok:true`，cases=11 |
+| 回归测试 | `npm run test:regression` | ✅ 通过 | `ok:true`，8 组 |
+| M5 提交工作台回归 | `npm run test:m5` | ✅ 通过 | `ok:true`，**145 项断言**（视觉精修未破坏 `CommitWorkbench.vue` 的类名与纯文本按钮正则依赖） |
+| Release 打包 | `npm run exe:release` | ✅ 通过 | 产出 `src-tauri/target/release/commitorbit.exe`（内嵌前端 dist，含新图标与新配色） |
+| 实机配色复核 | 临时 16 提交 6 泳道仓库 + WebView2 CDP 截图 | ✅ 通过 | 6 条泳道 6 种颜色，色值与 `PALETTE` 一致；临时仓库已删除 |
+
+### 调色板与挑色校验明细（`npm run test:palette`）
+
+| 校验项 | 阈值 | 实测 | 结果 |
+|---|---|---|---|
+| 非主线色位 vs 画布语义色（6 个） | OKLab ΔE ≥ 12 | 主线青 12.02（`#488d93`）、评审琥珀 14.53、冲突红 13.04、可干净合并绿 13.64、未提交青 12.94、共同祖先白 21.67 | ✅ |
+| 全部色位对画布底色 `#0d0f14` 对比度 | ≥ 4.5:1 | 最低 5.03:1（`#488d93`） | ✅ |
+| 调色板内部 ΔE < 10 的近色对 | ≤ 2 对 | 2 对（`#6b8fd6` vs `#9386c4` 5.79、`#6b8fd6` vs `#8fa3ff` 8.99） | ✅ |
+| 60 个确定性随机仓库首次布局 | 相邻撞色对 = 0 | 0 对，最小相邻 ΔE 11.3 | ✅ |
+| 同上 | 主线色泄漏 = 0 | 0 | ✅ |
+| 同上 | 语义撞车节点 = 0 | 0 | ✅ |
+| 增量刷新（前插 6 提交含 merge，带 laneHints） | 撞色对 = 0 | 0 | ✅ |
+| 同上 | 旧节点泳道 / 颜色零变化 | lane 变化 0、颜色变化 0 | ✅ |
+| 章鱼形态（8 / 16 条并发分支，各 60 种子） | **只报告不断言** | 0/60 种子出现同色相邻，最小相邻 ΔE 10.1 | ℹ️ |
+
+**换色前后对比（调色板 vs 画布语义色）**：改前 10 个色位与语义色撞车，最严重 `#5bc48a` vs 可干净合并绿 `#34d399` ΔE **4.1**（几乎同色）、`#d97762` vs 冲突红 `#f87171` **6.0**、另有 3 个色位撞主线青（8.1~8.4）；改后最差 **12.0**，无一处低于 12。内部两两最小 ΔE 由 3.5 升到 5.8。
+
+**可访问性修复**：`--text-muted` 由 `#64748b` 提亮到 `#7d8ba0`——原值在卡片底 `#151924` 上 3.69:1、控件底 `#1b2130` 上 3.38:1（低于正文 4.5:1），新值在各层背景为 4.65~5.69:1。
+
+**已知边界（未修）**：极端多分支仓库仍可能出现同色相邻。根因是新开泳道挑色时只看 `state.lanes` 当前已占用的槽位，若相邻槽位稍后才出现则看不到它；换调色板治不了根，需改挑色算法（如记住最近若干行每条泳道实际用过的颜色）。本轮只换色值与挑色策略，未做该改造。**浅色主题未实现**（仍只有深色一套，`GraphRenderer.ts` 里还有画布硬编码颜色）。
+
 ---
 
 ## 三、关键性能与边界实测
@@ -185,10 +225,14 @@ npm run build
 
 # 算法与回归测试
 npm run test:layout        # 15 万布局耗时 / 严格拓扑 / 追加 5 万零位移
+npm run test:palette       # 泳道调色板约束 + 邻居感知挑色（语义色距离 / 对比度 / 近色对 / 60 随机仓 + 增量刷新；改 PALETTE 或挑色逻辑必跑）
 npm run test:m2            # M2 9 组回归
 npm run test:m4            # M4 11 项归因回归
 npm run test:m5            # M5 提交工作台 145 项断言（真实 store F1–F7 + CommitWorkbench.vue SSR F8 + 自定义渲染器挂载 F9/F9b + 截断计数 F10）
 npm run test:regression    # 真实 Pinia store 8 组回归
+
+# 图标重新生成（改 src/assets/brand.js 后）
+npm run gen:icons
 
 # Rust 单测（先确保 cargo 在 PATH；cargo 相关命令请串行执行）
 cd src-tauri

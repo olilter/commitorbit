@@ -83,6 +83,7 @@ npm run exe:export:desktop    # → 另复制一份到桌面 CommitOrbit.exe，�
 ### 运行自动化验证
 ```powershell
 npm run test:layout        # 10 万布局耗时（含宽松性能阈值护栏）/ 严格拓扑校验 / 追加 5 万老节点零位移
+npm run test:palette       # 泳道调色板约束 + 邻居感知挑色：语义色距离 / 对比度 / 近色对 / 60 随机仓 + 增量刷新撞色与旧节点稳定性（改 PALETTE 或挑色逻辑必跑）
 npm run test:m2            # M2 前插合并严格拓扑 / 镜头补偿屏幕零位移 / 虚拟节点 / 横向星轨取景与 resize 相机锚定（R6-1）/ Diff hunk 解析
 npm run test:m4            # M4-B 行号区间重叠 / 20 万行大补丁栈安全 / 密集交错性能护栏 / 降级预算（11 项）
 npm run test:m5            # M5 提交工作台回归：真实 store 流程 F1–F7 + 真实 CommitWorkbench.vue SSR 断言 F8 + 自定义渲染器挂载 F9/F9b + 截断计数 F10 + 选区自愈 F11（145 项断言）
@@ -103,7 +104,7 @@ cd src-tauri; $env:Path = "$env:USERPROFILE\.cargo\bin;$env:Path"; cargo test --
 
 ## 测试与审查报告
 
-- **[docs/TEST_REPORT.md](docs/TEST_REPORT.md)**：测试与验收总报告——自动化测试矩阵（Rust 48 项单测、前端 8 组回归 + M5 145 项断言、M2 9 组、M4 11 项、15 万节点布局压测）、最新实测数据（Release 打开 10 万提交 ~0.48s、10 万提交仓提交 IPC ~0.96s、前端 JS gzip 75.29 kB 等）、专项安全边界验证与审查闭环记录。
+- **[docs/TEST_REPORT.md](docs/TEST_REPORT.md)**：测试与验收总报告——自动化测试矩阵（Rust 48 项单测、前端 8 组回归 + M5 145 项断言、M2 9 组、M4 11 项、15 万节点布局压测）、最新实测数据（Release 打开 10 万提交 ~0.48s、10 万提交仓提交 IPC ~0.96s、前端 JS gzip 78.12 kB 等）、专项安全边界验证与审查闭环记录。
 - **[docs/reviews/](docs/reviews/)**：十轮独立代码复审报告原文（`round1.md` ~ `round10.md`）。第八轮复审完全签收（0 待修缺陷）；第九轮（M5）指出 2 项 P2（R9-1、R9-2）+ 4 项 P3（R9-3~R9-6），已全部修复（`484eaf8`）并补回归；**第十轮复审完全签收：R9-1~R9-6 全部关闭，0 个新增 P1/P2/P3 待修缺陷，M5 正式关闭**。
 - **[docs/perf/gui-fps.json](docs/perf/gui-fps.json) + [docs/screenshots/gui-drag-zoom.gif](docs/screenshots/gui-drag-zoom.gif)**：GUI 拖动/缩放帧率实测原始数据与录屏（`npm run test:gui-perf`）——10 万条已加载：rAF 基线 ~56 fps、拖动/缩放各段 p95 帧间隔 18.2~18.6 ms、HUD 活动帧率 54~56 fps、每帧 JS 绘制 0.3~0.8 ms（峰值 1.6 ms）、全景 6% 可见节点 ≤99 / 标签 ≤14；含 50,400 与 100,000 条两场景、偶发 0.45~0.5 s 单帧停顿的实测与归因（见 [TEST_REPORT §三.1](docs/TEST_REPORT.md)）。
 
@@ -141,6 +142,16 @@ cd src-tauri; $env:Path = "$env:USERPROFILE\.cargo\bin;$env:Path"; cargo test --
 - **第十轮复审（R10）签收**：对 R9-1~R9-6 逐项核验全部关闭——独立变异测试证实 R17（撤掉「HEAD 仍游离」校验后撤销确实会把符号 HEAD 写成裸 OID）、F9/F9b（删掉 `onToggle` 回写后勾选框失败态考点恰好失败）、F10（改回按 entries 统计后 4 条断言失败）均非空转；基准全绿（Rust 48 项、`test:m5` 145 断言、gzip 75.29 kB、`clippy` 0 警告），**0 个新增待修缺陷（P1/P2/P3）**，仅余 5 条无需改业务代码的观察项。报告见 [docs/reviews/round10.md](docs/reviews/round10.md)，第九轮报告见 [docs/reviews/round9.md](docs/reviews/round9.md)。
 - **实测反馈修复（2026-12-31 19:09，演示仓库 `E:\gittestdemo` 实测发现）**：把全部改动提交后 `UNCOMMITTED` 节点消失，但选区仍保留该虚拟 SHA——右栏停在已消失的「工作区未提交」，此时再点真实提交会与它组成「幽灵双选」。修复：`performRefresh` 收敛处按刷新后的 `commits`（含现存虚拟节点）回收失效选区并复位 diff（对 `STASH-*` 被 pop/drop 同样生效），`runUndoLast` 改为按 UNCOMMITTED 节点是否存在刷新工作区列表；新增回归 F11（9 断言），`test:m5` 136 → 145。Release EXE 重建（19:09，14,325,760 字节，sha256 `ef262956…`）并导出 `release/CommitOrbit.exe`。
 
+## 界面视觉与配色（2027-01-01 精修）
+
+- **设计 token 单一来源**：`src/styles.css` 顶部 `:root` 是全应用唯一的颜色 / 圆角 / 间距 / 字号 / 阴影 / 动效来源（73 个变量）；按钮与输入框用 `:where()` 零特异性统一声明基座，组件只写变体；控件密度两级（顶栏/浮层 28px、面板内 24px）；深色细滚动条、`prefers-reduced-motion`、`:focus-visible` 全局生效。
+- **可访问性**：`--text-muted` 由 `#64748b` 提亮到 `#7d8ba0`——原值在卡片底上仅 3.69:1、控件底上 3.38:1（低于正文 4.5:1），新值在各层背景为 4.65~5.69:1。
+- **统一线性图标**：`src/components/Icon.vue`（24×24 viewBox、`currentColor`、默认线宽 1.7，27 个图标）替换全部字符字形图标，线宽与基线不再受字体回退影响。
+- **顶栏与布局层级**：顶栏按「仓库 / 同步 / 引用 / 视图」分组，只保留「打开仓库」一个填充型主操作；状态条左状态右读数、溢出省略；窄窗口（1180/1200px 断点）隐藏次要提示，修复 HUD 与图例互相遮挡。
+- **应用图标**：`src/assets/brand.js` 是图标几何的唯一真实来源（圆角画板 + 透明留白 + 描边 + 青色星轨 + 琥珀卫星节点，16/24px 用简化版），`npm run gen:icons` 从它生成 7 档 PNG、多档 ICO（16/24/32/48/64/256）、`favicon.svg` 与顶栏 `brand-mark.svg`——窗口图标、任务栏图标、网页图标、顶栏 logo 永远一致。改图标只改 `brand.js` 后跑 `npm run gen:icons`。
+- **泳道配色（邻居感知挑色 + 换色）**：颜色分配由全局计数器改为 `pickLaneColor()`——看左右各 3 条泳道、用预计算的 OKLab 距离矩阵、禁止主线色分给非主线泳道、优先继承（merge 父继承子色 / 泳道沿用旧色）但撞色时重挑。`PALETTE` 同时换掉 10 个与画布语义弧撞车的色位：改前最严重的是 `#5bc48a` vs 可干净合并绿 `#34d399`（ΔE 4.1，几乎同色）与 `#d97762` vs 冲突红 `#f87171`（6.0）；改后与 6 个语义色的最小 ΔE 为 12.0~21.7，最低对比度 5.03:1。**验收用 `npm run test:palette`**：60 个随机仓库 + 增量刷新的相邻撞色对、主线色泄漏、语义撞车节点均为 0，旧节点泳道/颜色零变化。
+- **已知边界**：极端多分支仓库仍可能出现同色相邻（新开泳道挑色时看不到稍后才出现的相邻槽位）；章鱼形态压测只报告不断言。浅色主题尚未实现。
+
 ## 代码审查加固（P1 / P2 / P3）
 
 针对 M4 后全面代码审查报告已完成加固：
@@ -159,4 +170,6 @@ cd src-tauri; $env:Path = "$env:USERPROFILE\.cargo\bin;$env:Path"; cargo test --
 > **产品原则**：CommitOrbit 始终是**纯本地、零外部服务依赖的轻量单文件桌面工具**（双击 EXE 即用，不要求联网或运行其他服务）。
 > 原「对接 CodeHub 云端 API 拉取 PR」与「接入 Ollama 本地大模型解释冲突」方案已于 2026-12-31 **明确废弃**。「为什么会分叉 / 为什么会冲突」全部改由**确定性本地算法**回答。
 >
-> **截至 2026-12-31，规划中的 M1 → M5 五个里程碑已全部实现**（M5 为星轨内提交工作台：`build` / `test:layout` / `test:m2` / `test:m4` 11 项 / `test:regression` 8 组 / `test:m5` 145 断言 / `cargo test` 48 项 / `clippy` 0 警告全绿；第九轮复审 R9-1~R9-6 已修复（`484eaf8`）；**第十轮独立复审完全签收（R9-1~R9-6 全部关闭、0 个新增待修缺陷，M5 关闭）**；Release EXE 已在全部代码定稿后重建；**GUI 拖动/缩放帧率实测与录屏已补齐**（§三.1、`docs/perf/gui-fps.json`、`docs/screenshots/gui-drag-zoom.gif`））。前八个阶段的代码审查加固记录如下：M2 之后第二轮复审 NEW-1/2/3 与 R-1/R-2/R-3、第三轮复审 NEW-4/NEW-5/NEW-6、第四轮复审 R4-1~R4-4、第六轮复审 R6-1~R6-3、第七轮复审 R7-1 均已修复并补回归测试；**第八轮复审完全签收，R7-1 关闭**。
+> **截至 2027-01-01，规划中的 M1 → M5 五个里程碑已全部实现**（M5 为星轨内提交工作台：`build` / `test:layout` / `test:palette` / `test:m2` / `test:m4` 11 项 / `test:regression` 8 组 / `test:m5` 145 断言 / `cargo test` 48 项 / `clippy` 0 警告全绿；第九轮复审 R9-1~R9-6 已修复（`484eaf8`）；**第十轮独立复审完全签收（R9-1~R9-6 全部关闭、0 个新增待修缺陷，M5 关闭）**；Release EXE 已在全部代码定稿后重建；**GUI 拖动/缩放帧率实测与录屏已补齐**（§三.1、`docs/perf/gui-fps.json`、`docs/screenshots/gui-drag-zoom.gif`））。2027-01-01 另完成一轮前端视觉与交互精修（见上文「界面视觉与配色」）。前八个阶段的代码审查加固记录如下：M2 之后第二轮复审 NEW-1/2/3 与 R-1/R-2/R-3、第三轮复审 NEW-4/NEW-5/NEW-6、第四轮复审 R4-1~R4-4、第六轮复审 R6-1~R6-3、第七轮复审 R7-1 均已修复并补回归测试；**第八轮复审完全签收，R7-1 关闭**。
+>
+> **待办候选**：① 浅色主题（当前只有深色一套，`GraphRenderer.ts` 仍有画布硬编码颜色）；② 修挑色算法在极端多分支仓库的同色相邻边界（需让挑色记住最近若干行每条泳道实际用过的颜色）。
