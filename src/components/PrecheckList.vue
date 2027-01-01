@@ -11,7 +11,7 @@
         </span>
         <div class="pc-spacer"></div>
         <button class="pc-btn" @click="emit('locate', item)">定位弧线</button>
-        <button class="pc-btn danger" title="移除这条预检弧" @click="store.removePrecheck(item.key)">✕</button>
+        <button class="pc-btn danger icon-only" title="移除这条预检弧" aria-label="移除这条预检弧" @click="store.removePrecheck(item.key)"><Icon name="close" :size="13" /></button>
       </div>
       <div class="pc-route">
         <b class="mono">{{ item.sourceLabel }}</b>
@@ -105,6 +105,7 @@
 </template>
 
 <script setup lang="ts">
+import Icon from './Icon.vue'
 import { useGraphStore, type PrecheckItem } from '../stores/graph'
 
 const store = useGraphStore()
@@ -135,56 +136,49 @@ function endpointsLoaded(item: PrecheckItem): boolean {
 </script>
 
 <style scoped>
-.pc-list { display: flex; flex-direction: column; gap: 8px; margin-bottom: 14px; }
+.pc-list { display: flex; flex-direction: column; gap: var(--sp-3); margin-bottom: var(--sp-5); }
 .pc-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 2px; }
-.pc-title { font-size: 12px; font-weight: 600; color: #cbd5e1; }
+.pc-title { font-size: var(--fs-md); font-weight: 600; color: var(--text-secondary); }
 .pc-spacer { flex: 1; }
-.pc-card { background: #141a19; border: 1px solid rgba(52, 211, 153, 0.32); border-radius: 8px; padding: 10px; }
-.pc-card.conflict { background: #1a1417; border-color: rgba(248, 113, 113, 0.36); }
-.pc-row-top { display: flex; align-items: center; gap: 6px; margin-bottom: 7px; }
-.pc-pill { font-size: 11px; font-weight: 700; padding: 2px 8px; border-radius: 4px; }
-.p-clean { background: rgba(52, 211, 153, 0.16); color: #34d399; }
-.p-contained { background: rgba(43, 184, 168, 0.14); color: #5eead4; }
-.p-conflict { background: rgba(248, 113, 113, 0.18); color: #f87171; }
-.pc-btn {
-  background: #1b2130; border: 1px solid #2d3648; color: #cbd5e1; border-radius: 4px;
-  padding: 2px 7px; font-size: 11px; cursor: pointer;
-}
-.pc-btn:hover { border-color: #4b5b7a; }
-.pc-btn.danger:hover { border-color: #f87171; color: #fca5a5; }
-.pc-route { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 12px; color: #eef2f7; }
-.pc-arrow { color: #94a3b8; font-size: 11px; }
-.pc-shas { font-size: 10.5px; color: #64748b; margin-top: 4px; }
-.pc-desc { font-size: 11.5px; line-height: 1.55; color: #cbd5e1; margin-top: 6px; }
-.pc-desc.clean { color: #6ee7b7; }
-.pc-desc.bad { color: #fca5a5; }
-.pc-timeout-note { color: #fbbf24; }
-.pc-trunc-warn { margin-top: 6px; font-size: 11px; color: #fbbf24; line-height: 1.5; }
-.pc-files-details { margin-top: 6px; }
-.pc-files-details summary { cursor: pointer; color: #f87171; font-size: 11px; outline: none; }
-.pc-files { margin-top: 5px; background: rgba(0, 0, 0, 0.25); border-radius: 5px; padding: 6px 8px; max-height: 180px; overflow-y: auto; }
-.pc-file { font-size: 11px; color: #e2e8f0; line-height: 1.6; display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 2px 4px; border-radius: 3px; }
+.pc-card { background: #141a19; border: 1px solid var(--line-success); border-radius: var(--r-md); padding: var(--sp-4); }
+.pc-card.conflict { background: #1a1417; border-color: var(--line-danger); }
+.pc-row-top { display: flex; align-items: center; gap: var(--sp-2); margin-bottom: var(--sp-3); }
+.pc-pill { font-size: var(--fs-xs); font-weight: 700; padding: 2px var(--sp-3); border-radius: var(--r-xs); }
+.p-clean { background: rgba(52, 211, 153, 0.16); color: var(--success); }
+.p-contained { background: var(--tint-accent); color: var(--accent-bright); }
+.p-conflict { background: rgba(248, 113, 113, 0.18); color: var(--danger); }
+.pc-btn.danger:hover:not(:disabled) { border-color: var(--danger); color: var(--danger-text); }
+.pc-route { display: flex; align-items: center; gap: var(--sp-2); flex-wrap: wrap; font-size: var(--fs-md); color: var(--text-primary); }
+.pc-arrow { color: var(--text-tertiary); font-size: var(--fs-xs); }
+.pc-shas { font-size: var(--fs-2xs); color: var(--text-muted); margin-top: var(--sp-1); }
+.pc-desc { font-size: var(--fs-sm); line-height: 1.6; color: var(--text-secondary); margin-top: var(--sp-2); }
+.pc-desc.clean { color: var(--success-text); }
+.pc-desc.bad { color: var(--danger-text); }
+.pc-timeout-note { color: var(--warn); }
+.pc-trunc-warn { margin-top: var(--sp-2); font-size: var(--fs-xs); color: var(--warn); line-height: 1.55; }
+.pc-files-details { margin-top: var(--sp-2); }
+.pc-files-details summary { cursor: pointer; color: var(--danger); font-size: var(--fs-xs); outline: none; }
+.pc-files { margin-top: var(--sp-2); background: rgba(0, 0, 0, 0.25); border-radius: var(--r-sm); padding: var(--sp-2) var(--sp-3); max-height: 180px; overflow-y: auto; }
+.pc-file { font-size: var(--fs-xs); color: var(--text-primary); line-height: 1.6; display: flex; align-items: center; justify-content: space-between; gap: var(--sp-2); padding: 2px var(--sp-1); border-radius: var(--r-xs); }
 .pc-file.clickable { cursor: pointer; }
 .pc-file.clickable:hover { background: rgba(248, 113, 113, 0.14); }
 .pc-file.active { background: rgba(248, 113, 113, 0.2); }
 .pc-file-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
-.pc-file-act { font-size: 10px; color: #fca5a5; border: 1px solid rgba(248, 113, 113, 0.35); border-radius: 3px; padding: 0 4px; flex-shrink: 0; }
-.pc-file-hint { font-size: 10.5px; color: #94a3b8; margin-top: 5px; }
-.pc-div-actions { display: flex; gap: 6px; margin-top: 7px; }
-.div-btn:hover:not(:disabled) { border-color: rgba(43, 184, 168, 0.55); color: #5eead4; }
-.div-btn:disabled { opacity: 0.55; cursor: not-allowed; }
-.pc-more { font-size: 11px; color: #94a3b8; margin-top: 3px; }
-.pc-warn { font-size: 11px; color: #fbbf24; margin-top: 6px; }
-.pc-hl-actions { margin-top: 8px; display: flex; gap: 6px; }
-.hl-btn.active { border-color: rgba(248, 113, 113, 0.55); color: #fca5a5; background: rgba(248, 113, 113, 0.1); }
-.hl-btn:disabled { opacity: 0.55; cursor: not-allowed; }
-.pc-hl-box { margin-top: 8px; background: rgba(0, 0, 0, 0.22); border: 1px solid rgba(248, 113, 113, 0.2); border-radius: 6px; padding: 8px; }
-.pc-hl-line { display: flex; align-items: center; gap: 7px; font-size: 11px; color: #e2e8f0; line-height: 1.65; }
+.pc-file-act { font-size: var(--fs-2xs); color: var(--danger-text); border: 1px solid var(--line-danger); border-radius: var(--r-xs); padding: 0 4px; flex: none; }
+.pc-file-hint { font-size: var(--fs-2xs); color: var(--text-tertiary); margin-top: var(--sp-2); }
+.pc-div-actions { display: flex; gap: var(--sp-2); margin-top: var(--sp-3); }
+.div-btn:hover:not(:disabled) { border-color: var(--accent-border); color: var(--accent-bright); }
+.pc-more { font-size: var(--fs-xs); color: var(--text-tertiary); margin-top: 3px; }
+.pc-warn { font-size: var(--fs-xs); color: var(--warn); margin-top: var(--sp-2); }
+.pc-hl-actions { margin-top: var(--sp-3); display: flex; gap: var(--sp-2); }
+.hl-btn.active { border-color: rgba(248, 113, 113, 0.55); color: var(--danger-text); background: var(--tint-danger); }
+.pc-hl-box { margin-top: var(--sp-3); background: rgba(0, 0, 0, 0.22); border: 1px solid rgba(248, 113, 113, 0.2); border-radius: var(--r-sm); padding: var(--sp-3); }
+.pc-hl-line { display: flex; align-items: center; gap: var(--sp-2); font-size: var(--fs-xs); color: var(--text-primary); line-height: 1.65; }
 .pc-hl-line b { color: #f8fafc; }
-.hl-ring { width: 9px; height: 9px; border-radius: 50%; display: inline-block; flex-shrink: 0; border: 2px solid; }
-.hl-ring.src { border-color: #f87171; }
-.hl-ring.tgt { border-color: #fbbf24; }
-.pc-hl-more { font-size: 11px; color: #fbbf24; margin-top: 6px; line-height: 1.55; }
-.pc-hl-ok { font-size: 11px; color: #5eead4; margin-top: 6px; line-height: 1.55; }
-.pc-hl-btns { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.hl-ring { width: 9px; height: 9px; border-radius: 50%; display: inline-block; flex: none; border: 2px solid; }
+.hl-ring.src { border-color: var(--danger); }
+.hl-ring.tgt { border-color: var(--warn); }
+.pc-hl-more { font-size: var(--fs-xs); color: var(--warn); margin-top: var(--sp-2); line-height: 1.6; }
+.pc-hl-ok { font-size: var(--fs-xs); color: var(--accent-bright); margin-top: var(--sp-2); line-height: 1.6; }
+.pc-hl-btns { display: flex; flex-wrap: wrap; gap: var(--sp-2); margin-top: var(--sp-3); }
 </style>

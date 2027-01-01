@@ -1279,7 +1279,7 @@ export const useGraphStore = defineStore('graph', () => {
       p => switchBranch(p, trimmedName, detach),
       info => detach
         ? `已游离 HEAD 检出到 ${trimmedName}（只看代码，切回任意本地分支即可恢复）`
-        : `已切换到分支 ${trimmedName}（HEAD ${info.headSha?.slice(0, 7) ?? ''}，可通过「撤销 ↩」切回）`
+        : `已切换到分支 ${trimmedName}（HEAD ${info.headSha?.slice(0, 7) ?? ''}，可通过「撤销」切回）`
     )
   }
 

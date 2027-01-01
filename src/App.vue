@@ -2,38 +2,41 @@
   <div class="app-shell">
     <header class="topbar">
       <div class="brand">
-        <svg width="28" height="28" viewBox="0 0 32 32" fill="none" aria-hidden="true">
-          <rect width="32" height="32" rx="8" fill="#0d0f14" stroke="#232834" />
-          <ellipse cx="16" cy="16" rx="11" ry="6.5" transform="rotate(-25 16 16)" stroke="#2bb8a8" stroke-width="2" />
-          <circle cx="16" cy="16" r="4.5" fill="#5eead4" />
-        </svg>
+        <img class="brand-mark" :src="brandMark" width="28" height="28" alt="" aria-hidden="true" />
         <div class="brand-text">
           <span class="brand-name">CommitOrbit</span>
           <span class="brand-sub">星轨</span>
         </div>
       </div>
 
-      <div class="toolbar">
-        <div class="repo-box">
-          <input
-            v-model="repoPath"
-            class="repo-input mono"
-            placeholder="输入本地 Git 仓库路径，如 E:\commitorbit"
-            @keyup.enter="openPath(repoPath)"
-          />
-          <button class="tb-btn" @click="pickFolder">浏览…</button>
-          <button class="tb-btn accent" :disabled="store.loading" @click="openPath(repoPath)">
-            {{ store.loading ? '打开中…' : '打开仓库' }}
-          </button>
-        </div>
+      <div class="tb-group">
+        <input
+          v-model="repoPath"
+          class="repo-input mono"
+          placeholder="输入本地 Git 仓库路径，如 E:\commitorbit"
+          aria-label="本地 Git 仓库路径"
+          @keyup.enter="openPath(repoPath)"
+        />
+        <button class="tb-btn" title="选择本地仓库目录" @click="pickFolder">
+          <Icon name="folder" :size="15" />浏览
+        </button>
+        <button class="tb-btn accent" :disabled="store.loading" @click="openPath(repoPath)">
+          {{ store.loading ? '打开中…' : '打开仓库' }}
+        </button>
+      </div>
 
-        <template v-if="store.repoInfo">
-          <div class="sep"></div>
-          <button class="tb-btn" :class="{ accent: store.liveWatch }" @click="store.toggleLiveWatch()">
-            {{ store.liveWatch ? '监听中 · 点击暂停' : '恢复监听' }}
+      <template v-if="store.repoInfo">
+        <div class="tb-group">
+          <button
+            class="tb-btn"
+            :class="{ on: store.liveWatch }"
+            :title="store.liveWatch ? '正在监听 .git 变化，点击暂停自动同步' : '自动监听已暂停，点击恢复'"
+            @click="store.toggleLiveWatch()"
+          >
+            <Icon :name="store.liveWatch ? 'pause' : 'play'" :size="15" />{{ store.liveWatch ? '监听中' : '恢复监听' }}
           </button>
-          <button class="tb-btn" :disabled="store.syncing" @click="store.performRefresh(false)">
-            {{ store.syncing ? '同步中…' : '立即同步' }}
+          <button class="tb-btn" :disabled="store.syncing" title="立即重新读取仓库状态" @click="store.performRefresh(false)">
+            <Icon name="refresh" :size="15" />{{ store.syncing ? '同步中…' : '同步' }}
           </button>
           <button
             v-if="store.worktree?.hasChanges"
@@ -41,8 +44,11 @@
             :title="store.worktree.truncated ? '工作区状态输出超过 4MiB 已截断，数量仅为部分统计；点击聚焦并查看未提交 Diff' : '聚焦并查看未提交工作区行级 Diff'"
             @click="openWorktreeNode"
           >
-            未提交改动 ({{ store.worktree.truncated ? '≥' : '' }}{{ store.worktree.staged + store.worktree.unstaged + store.worktree.untracked }}{{ store.worktree.truncated ? ' · 已截断' : '' }})
+            未提交改动 {{ store.worktree.truncated ? '≥' : '' }}{{ store.worktree.staged + store.worktree.unstaged + store.worktree.untracked }}{{ store.worktree.truncated ? ' · 已截断' : '' }}
           </button>
+        </div>
+
+        <div class="tb-group">
           <div ref="branchWrapRef" class="branch-menu-wrap">
             <button
               class="tb-btn"
@@ -51,7 +57,8 @@
               title="本地分支切换、新建分支、新建标签"
               @click="toggleBranchPanel"
             >
-              分支：{{ store.repoInfo?.headBranch || '游离 HEAD' }} ▾
+              <Icon name="branch" :size="15" />{{ store.repoInfo?.headBranch || '游离 HEAD' }}
+              <Icon name="chevron-down" :size="14" :stroke-width="2" />
             </button>
             <BranchPanel
               v-if="branchPanelOpen"
@@ -66,19 +73,32 @@
             :title="undoTooltip"
             @click="doUndo"
           >
-            撤销 ↩<span v-if="store.undoStack.length" class="undo-count">{{ store.undoStack.length }}</span>
+            <Icon name="undo" :size="15" />撤销<span v-if="store.undoStack.length" class="undo-count">{{ store.undoStack.length }}</span>
           </button>
-        </template>
+        </div>
+      </template>
 
-        <div class="sep"></div>
-
-        <button class="tb-btn" @click="toggleOrientation">
-          {{ store.orientation === 'orbit' ? '切换纵向紧凑' : '切换横向星轨' }}
+      <div class="tb-group">
+        <button
+          class="tb-btn"
+          :title="store.orientation === 'orbit' ? '当前为横向星轨，点击切换为纵向紧凑布局' : '当前为纵向紧凑，点击切换为横向星轨布局'"
+          @click="toggleOrientation"
+        >
+          <Icon :name="store.orientation === 'orbit' ? 'rows' : 'orbit'" :size="15" />{{ store.orientation === 'orbit' ? '纵向紧凑' : '横向星轨' }}
         </button>
-        <button class="tb-btn" @click="graphRef?.resetView()">回到最新</button>
-        <button class="tb-btn" @click="graphRef?.clearOffsets()">重置排布</button>
-        <button class="tb-btn" :class="{ active: panelWide }" title="加宽右侧面板（选中工作区节点时自动加宽）" @click="widePanel = !widePanel">
-          {{ widePanel ? '恢复窄栏' : workbenchWide ? '已自动加宽' : '加宽 Diff 栏' }}
+        <button class="tb-btn" title="把镜头移回最新提交" @click="graphRef?.resetView()">
+          <Icon name="locate" :size="15" />回到最新
+        </button>
+        <button class="tb-btn" title="清除手动拖拽的节点偏移，恢复自动排布" @click="graphRef?.clearOffsets()">
+          <Icon name="reset" :size="15" />重置排布
+        </button>
+        <button
+          class="tb-btn"
+          :class="{ on: panelWide }"
+          title="加宽右侧面板（选中工作区节点时自动加宽）"
+          @click="widePanel = !widePanel"
+        >
+          <Icon name="panel" :size="15" />{{ widePanel ? '恢复窄栏' : workbenchWide ? '已自动加宽' : '加宽面板' }}
         </button>
       </div>
     </header>
@@ -86,25 +106,27 @@
     <div class="subbar">
       <span class="mode-badge local">{{ store.repoInfo ? '本地真实仓库' : '未打开仓库' }}</span>
       <span v-if="store.repoInfo" class="live-badge" :class="{ paused: !store.liveWatch }">
-        ● {{ store.liveWatch ? '.git 实时监听已开启' : '自动监听已暂停' }}
+        <i class="live-dot"></i>{{ store.liveWatch ? '实时监听中' : '自动监听已暂停' }}
       </span>
-      <span v-if="store.lastSyncText && store.repoInfo" class="sub-item accent">{{ store.lastSyncText }}</span>
-      <span v-if="store.opsNotice && store.repoInfo" class="sub-item accent ops-notice">{{ store.opsNotice }}</span>
       <span v-if="store.repoInfo" class="mono sub-item path-ellipsis" :title="store.repoInfo.path">{{ store.repoInfo.path }}</span>
-      <span class="sub-item">分支/标签：{{ store.refs.length }}</span>
-      <span class="sub-item">已加载：<b>{{ store.totalLoaded.toLocaleString() }}</b></span>
-      <span v-if="store.repoInfo" class="sub-item">HEAD：{{ store.repoInfo?.headBranch || 'detached' }}</span>
+      <span v-if="store.lastSyncText && store.repoInfo" class="sub-item accent">{{ store.lastSyncText }}</span>
+      <span v-if="store.opsNotice && store.repoInfo" class="sub-item accent ops-notice" :title="store.opsNotice">{{ store.opsNotice }}</span>
       <div class="spacer"></div>
-      <span class="sub-item muted">滚轮缩放 · 空白拖动平移 · 拖节点自由排布 · 单击看行级 Diff · Shift/连点双选对比</span>
+      <span class="sub-item">分支/标签 <b>{{ store.refs.length }}</b></span>
+      <span class="sub-item">已加载 <b>{{ store.totalLoaded.toLocaleString() }}</b></span>
+      <span v-if="store.repoInfo" class="sub-item">HEAD <b>{{ store.repoInfo?.headBranch || 'detached' }}</b></span>
+      <span class="sub-item sub-hint" :title="CANVAS_HINT">{{ CANVAS_HINT }}</span>
     </div>
 
     <div v-if="store.errorMsg" class="err-banner">
-      <span>{{ store.errorMsg }}</span>
-      <button class="close-btn" @click="store.errorMsg = ''">✕</button>
+      <Icon name="alert" :size="15" />
+      <span class="err-text">{{ store.errorMsg }}</span>
+      <button class="close-btn" title="关闭提示" aria-label="关闭提示" @click="store.errorMsg = ''"><Icon name="close" :size="14" /></button>
     </div>
     <div v-if="store.opsError && !branchPanelOpen" class="err-banner">
-      <span class="ops-banner-text">{{ store.opsError }}</span>
-      <button class="close-btn" @click="store.opsError = ''">✕</button>
+      <Icon name="alert" :size="15" />
+      <span class="err-text ops-banner-text">{{ store.opsError }}</span>
+      <button class="close-btn" title="关闭提示" aria-label="关闭提示" @click="store.opsError = ''"><Icon name="close" :size="14" /></button>
     </div>
 
     <main class="main-area">
@@ -155,7 +177,7 @@
               <button class="mini-btn primary-mini" :disabled="store.precheckLoading" @click="store.runPrecheckBranches()">
                 {{ store.precheckLoading ? '预检中…' : '预检合并' }}
               </button>
-              <button class="mini-btn" title="交换源与目标" @click="swapPrecheckBranches">⇄ 互换方向</button>
+              <button class="mini-btn" title="交换源与目标" @click="swapPrecheckBranches"><Icon name="swap" :size="13" />互换方向</button>
             </div>
             <div class="muted-hint">也可在图上双选两个提交后一键预检；绿实线弧=干净合并，红弧=有冲突文件。双选真实提交会自动给出分叉归因；冲突文件可点击看「哪几行撞车」的行级归因。</div>
           </div>
@@ -170,7 +192,7 @@
               :title="'点击查看 ' + b.name + ' 顶端提交'"
               @click="locateBranch(b.sha)"
             >
-              <i class="br-dot" :style="{ background: b.name === store.defaultBranch ? '#2bb8a8' : '#6b8fd6' }"></i>
+              <i class="br-dot" :style="{ background: b.name === store.defaultBranch ? 'var(--lane-main)' : 'var(--lane-alt)' }"></i>
               <span class="br-name mono">{{ b.name }}</span>
               <span v-if="b.isHead" class="br-head">HEAD</span>
               <span class="mono br-sha">{{ b.sha.slice(0, 7) }}</span>
@@ -207,7 +229,7 @@
                 <div class="meta-line">
                   已暂存 {{ store.worktree?.staged ?? 0 }} · 未暂存 {{ store.worktree?.unstaged ?? 0 }} · 未跟踪 {{ store.worktree?.untracked ?? 0 }}
                 </div>
-                <div v-if="store.worktree?.truncated" class="meta-line" style="color:#fbbf24">
+                <div v-if="store.worktree?.truncated" class="meta-line warn-text">
                   状态输出超过 4MiB 已截断，以上仅为部分统计，行级 Diff 与合并判断不受影响。
                 </div>
                 <div class="seg-group diff-scope-group">
@@ -258,10 +280,10 @@
             <template v-else>
               <div class="msg-box">{{ selectedLocal?.subject || '提交详情' }}</div>
               <div class="meta-line">{{ selectedLocal?.author }} · {{ selectedLocal ? formatTime(selectedLocal.time) : '' }}</div>
-              <div v-if="!store.repoInfo" class="muted-box" style="margin-top:10px">打开本地真实仓库后可查看完整行级 Diff。</div>
+              <div v-if="!store.repoInfo" class="muted-box mt-4">打开本地真实仓库后可查看完整行级 Diff。</div>
             </template>
 
-            <div v-if="store.mode === 'local'" class="pre-actions" style="margin-top:10px">
+            <div v-if="store.mode === 'local'" class="pre-actions">
               <button class="mini-btn" title="以当前选中提交为起点新建分支，或为其打标签" @click="openBranchPanelAtSelected">以此为起点建分支 / 标签</button>
             </div>
             <DiffViewer v-if="store.mode === 'local'" :diff="store.activeDiff" :loading="store.activeDiffLoading" :error="store.activeDiffError" />
@@ -272,13 +294,13 @@
         <!-- 双选 -->
         <template v-else>
           <div class="sel-head">
-            <span style="font-weight:600">双选对比</span>
+            <span class="sel-title">双选对比</span>
             <div class="spacer"></div>
             <button class="mini-btn" @click="store.clearSelection()">清空</button>
           </div>
           <div v-for="(sha, idx) in store.selectedShas" :key="sha" class="pair-card">
             <span class="pair-order mono">{{ idx + 1 }}</span>
-            <div style="min-width:0;flex:1">
+            <div class="pair-body">
               <div class="mono pair-sha">{{ displayShaLabel(sha) }}</div>
               <div class="pair-msg">{{ pairNodeSubject(sha) }}</div>
             </div>
@@ -298,7 +320,7 @@
             </div>
             <div class="muted-hint">预检结果弧直接画在星轨图上：绿色实线=无冲突，红色虚线=冲突；上方「分叉归因」卡已给出两侧自共同祖先以来的独有提交与高亮链路。</div>
           </template>
-          <div v-else class="muted-box" style="margin-top:10px">
+          <div v-else class="muted-box mt-4">
             双选包含工作区 / Stash 虚拟节点：请分别单击虚拟节点查看其行级 Diff，或选择两个真实提交做对比与合并预检。
           </div>
         </template>
@@ -317,10 +339,14 @@ import BranchPanel from './components/BranchPanel.vue'
 import DivergenceCard from './components/DivergenceCard.vue'
 import ConflictAttribution from './components/ConflictAttribution.vue'
 import CommitWorkbench from './components/CommitWorkbench.vue'
+import brandMark from './assets/brand-mark.svg'
+import Icon from './components/Icon.vue'
 import { WORKTREE_SHA } from './core/refresh'
 import type { PrecheckItem } from './stores/graph'
 import { useGraphStore } from './stores/graph'
 import { isTauriRuntime } from './services/git'
+
+const CANVAS_HINT = '滚轮缩放 · 空白拖动平移 · 拖节点自由排布 · 单击看行级 Diff · Shift/连点双选对比'
 
 const store = useGraphStore()
 const graphRef = ref<InstanceType<typeof CommitGraph> | null>(null)
@@ -491,105 +517,115 @@ function formatTime(sec: number) {
 </script>
 
 <style scoped>
-.app-shell { display: flex; flex-direction: column; height: 100vh; width: 100vw; overflow: hidden; background: #0a0b0d; color: #dbe3ee; }
-.topbar { display: flex; align-items: center; gap: 14px; padding: 10px 16px; border-bottom: 1px solid #1f2430; background: #101219; flex-wrap: wrap; }
-.brand { display: flex; align-items: center; gap: 10px; padding-right: 6px; }
-.brand-text { display: flex; align-items: baseline; gap: 6px; }
-.brand-name { font-weight: 700; font-size: 15px; letter-spacing: 0.2px; color: #f1f5f9; }
-.brand-sub { font-size: 12px; color: #5eead4; font-weight: 600; }
-.toolbar { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
-.seg-group { display: flex; }
-.seg-group .tb-btn:first-child { border-top-right-radius: 0; border-bottom-right-radius: 0; }
-.seg-group .tb-btn:last-child { border-top-left-radius: 0; border-bottom-left-radius: 0; margin-left: -1px; }
-.tb-btn { background: #171b24; color: #cbd5e1; border: 1px solid #2a3140; border-radius: 6px; padding: 6px 11px; font-size: 12px; cursor: pointer; transition: background 120ms, border-color 120ms; white-space: nowrap; }
-.tb-btn:hover { border-color: #3f4b63; background: #1d2230; }
-.tb-btn:disabled { opacity: 0.5; cursor: not-allowed; }
-.tb-btn.primary { border-color: rgba(43, 184, 168, 0.5); color: #5eead4; background: rgba(43, 184, 168, 0.1); }
-.tb-btn.primary.active, .tb-btn.active { border-color: rgba(94, 234, 212, 0.55); color: #5eead4; background: rgba(43, 184, 168, 0.14); }
-.tb-btn.accent { background: rgba(43, 184, 168, 0.16); border-color: rgba(43, 184, 168, 0.5); color: #5eead4; font-weight: 600; }
-.tb-btn.accent:hover { background: rgba(43, 184, 168, 0.24); }
-.tb-btn.wt-btn { border-color: rgba(251, 191, 36, 0.45); color: #fbbf24; background: rgba(251, 191, 36, 0.08); }
-.sep { width: 1px; height: 20px; background: #262c3a; margin: 0 2px; }
-.repo-box { display: flex; align-items: center; gap: 4px; }
-.repo-input { width: 230px; background: #0c0e14; border: 1px solid #2a3140; color: #dbe3ee; border-radius: 6px; padding: 6px 10px; font-size: 12px; outline: none; }
-.repo-input:focus { border-color: #2bb8a8; }
+.app-shell { display: flex; flex-direction: column; height: 100vh; width: 100vw; overflow: hidden; background: var(--bg-app); color: var(--text-secondary); }
+
+/* ── 顶栏：按「仓库 / 同步 / 引用 / 视图」分组，组内 6px、组间 16px ── */
+.topbar { display: flex; align-items: center; gap: var(--sp-3) var(--sp-6); padding: var(--sp-3) var(--sp-6); background: var(--bg-surface); border-bottom: 1px solid var(--border); flex-wrap: wrap; }
+.brand { display: flex; align-items: center; gap: var(--sp-3); flex: none; }
+.brand-mark { display: block; flex: none; border-radius: 6px; }
+.brand-text { display: flex; align-items: baseline; gap: var(--sp-2); }
+.brand-name { font-weight: 700; font-size: var(--fs-2xl); letter-spacing: 0.2px; color: var(--text-primary); }
+.brand-sub { font-size: var(--fs-md); color: var(--accent-bright); font-weight: 600; }
+.tb-group { display: flex; align-items: center; gap: var(--sp-2); flex: 0 1 auto; min-width: 0; }
+.repo-input { flex: 0 1 240px; min-width: 150px; width: auto; }
 .branch-menu-wrap { position: relative; }
-.undo-btn { display: inline-flex; align-items: center; gap: 5px; }
-.undo-count { font-size: 10px; background: rgba(94, 234, 212, 0.14); color: #5eead4; border-radius: 8px; padding: 0 5px; line-height: 16px; }
-.ops-notice { max-width: 420px; overflow: hidden; text-overflow: ellipsis; }
-.ops-banner-text { white-space: pre-wrap; word-break: break-word; line-height: 1.55; }
+.undo-count { font-size: var(--fs-2xs); background: var(--accent-soft); color: var(--accent-bright); border-radius: var(--r-pill); padding: 0 5px; line-height: 16px; }
 
-.subbar { display: flex; align-items: center; gap: 12px; padding: 6px 16px; font-size: 12px; color: #94a3b8; border-bottom: 1px solid #191d26; background: #0c0e13; white-space: nowrap; overflow: hidden; }
-.mode-badge { padding: 2px 8px; border-radius: 4px; font-size: 11px; font-weight: 600; flex-shrink: 0; }
-.mode-badge.local { background: rgba(107, 143, 214, 0.16); color: #93b4f5; }
-.live-badge { font-size: 11px; color: #34d399; background: rgba(52, 211, 153, 0.09); border: 1px solid rgba(52, 211, 153, 0.25); border-radius: 4px; padding: 1px 7px; flex-shrink: 0; }
-.live-badge.paused { color: #94a3b8; background: rgba(148, 163, 184, 0.08); border-color: #2a3140; }
-.sub-item b { color: #e2e8f0; }
-.accent { color: #5eead4 !important; }
-.muted { color: #64748b; }
-.path-ellipsis { overflow: hidden; text-overflow: ellipsis; max-width: 260px; }
+/* 开关型按钮：开启时描边与文字变青，不抢主操作的填充 */
+.tb-btn.on { color: var(--accent-bright); border-color: var(--accent-border); background: transparent; }
+.tb-btn.on:hover:not(:disabled) { background: var(--accent-soft); }
+/* 下拉展开中：中性按下态 */
+.tb-btn.active { color: var(--text-primary); background: var(--bg-control-hover); border-color: var(--border-hover); }
+/* 未提交改动：琥珀语义，与图上虚线环同色 */
+.tb-btn.wt-btn { color: var(--warn); border-color: var(--line-warn); background: var(--tint-warn); }
+.tb-btn.wt-btn:hover:not(:disabled) { background: rgba(251, 191, 36, 0.16); border-color: rgba(251, 191, 36, 0.6); }
+
+/* ── 状态条：左侧状态、右侧读数，长内容一律省略号而不是被窗口裁切 ── */
+.subbar { display: flex; align-items: center; gap: var(--sp-4); min-height: 30px; padding: var(--sp-2) var(--sp-6); font-size: var(--fs-md); color: var(--text-tertiary); background: var(--bg-sunken); border-bottom: 1px solid var(--border-subtle); white-space: nowrap; overflow: hidden; }
+.mode-badge { padding: 2px var(--sp-3); border-radius: var(--r-xs); font-size: var(--fs-xs); font-weight: 600; flex: none; }
+.mode-badge.local { background: var(--tint-info); color: var(--info); }
+.live-badge { display: inline-flex; align-items: center; gap: var(--sp-2); font-size: var(--fs-xs); color: var(--success); background: var(--tint-success); border: 1px solid var(--line-success); border-radius: var(--r-xs); padding: 1px 7px; flex: none; }
+.live-badge.paused { color: var(--text-tertiary); background: rgba(148, 163, 184, 0.08); border-color: var(--border-strong); }
+.live-dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; flex: none; }
+.sub-item { flex: none; }
+.sub-item b { color: var(--text-secondary); font-weight: 600; }
+.accent { color: var(--accent-bright) !important; }
+.muted { color: var(--text-muted); }
 .spacer { flex: 1; }
+.path-ellipsis { flex: 0 1 auto; min-width: 48px; overflow: hidden; text-overflow: ellipsis; }
+.ops-notice { max-width: 420px; overflow: hidden; text-overflow: ellipsis; }
+.sub-hint { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--text-muted); }
+@media (max-width: 1180px) { .sub-hint { display: none; } }
 
-.err-banner { display: flex; align-items: center; justify-content: space-between; background: rgba(248, 113, 113, 0.12); border-bottom: 1px solid rgba(248, 113, 113, 0.3); color: #fca5a5; padding: 8px 16px; font-size: 12.5px; }
-.close-btn { background: none; border: none; color: #fca5a5; cursor: pointer; font-size: 14px; }
+.err-banner { display: flex; align-items: flex-start; gap: var(--sp-3); background: var(--tint-danger); border-bottom: 1px solid var(--line-danger); color: var(--danger-text); padding: var(--sp-3) var(--sp-6); font-size: var(--fs-lg); }
+.err-banner .co-icon { margin-top: 2px; }
+.err-text { flex: 1; min-width: 0; line-height: 1.55; }
+.ops-banner-text { white-space: pre-wrap; word-break: break-word; }
+.close-btn { display: inline-flex; align-items: center; justify-content: center; width: 22px; height: 22px; flex: none; background: none; border: none; border-radius: var(--r-xs); color: inherit; cursor: pointer; opacity: 0.75; }
+.close-btn:hover { opacity: 1; background: var(--tint-danger); }
 
 .main-area { flex: 1; min-height: 0; display: flex; }
-.panel { width: 360px; flex-shrink: 0; border-left: 1px solid #1f2430; background: #101219; padding: 16px; overflow-y: auto; transition: width 140ms ease; }
-.panel.wide { width: min(680px, 48vw); }
-.p-title { margin: 0 0 8px; font-size: 15px; font-weight: 600; color: #f1f5f9; }
-.p-desc { margin: 0 0 14px; font-size: 12px; line-height: 1.65; color: #8b98ac; }
-.p-desc code { color: #5eead4; font-size: 11.5px; }
-.stat-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 16px; }
-.stat-card { background: #151924; border: 1px solid #232a3a; border-radius: 8px; padding: 10px; }
-.sc-val { font-size: 18px; font-weight: 700; color: #5eead4; }
-.sc-val small { font-size: 11px; font-weight: 400; color: #94a3b8; }
-.sc-key { font-size: 11px; color: #8b98ac; margin-top: 3px; }
-.sec-head { font-size: 12px; font-weight: 600; color: #cbd5e1; margin: 14px 0 8px; }
+.panel { width: clamp(320px, 25vw, 372px); flex: none; background: var(--bg-surface); border-left: 1px solid var(--border); padding: var(--sp-6); overflow-y: auto; transition: width 140ms var(--ease); }
+.panel.wide { width: min(680px, 50vw); }
+@media (max-width: 1180px) {
+  .panel { width: 320px; padding: var(--sp-5); }
+  .panel.wide { width: min(560px, 56vw); }
+}
+.p-title { margin: 0 0 var(--sp-2); font-size: var(--fs-2xl); font-weight: 600; color: var(--text-primary); }
+.p-desc { margin: 0 0 var(--sp-5); font-size: var(--fs-md); line-height: 1.7; color: var(--text-tertiary); }
+.p-desc code { font-family: var(--font-mono); color: var(--accent-bright); font-size: var(--fs-sm); }
+.stat-grid { display: grid; grid-template-columns: 1fr 1fr; gap: var(--sp-3); margin-bottom: var(--sp-5); }
+.stat-card { background: var(--bg-card); border: 1px solid var(--border); border-radius: var(--r-md); padding: var(--sp-4) var(--sp-5); }
+.sc-val { font-size: 19px; font-weight: 700; line-height: 1.2; color: var(--accent-bright); }
+.sc-val small { font-size: var(--fs-xs); font-weight: 400; color: var(--text-tertiary); margin-left: 2px; }
+.sc-key { font-size: var(--fs-xs); color: var(--text-tertiary); margin-top: 3px; }
+/* 分节标题：文字 + 一条发丝线，靠对齐与留白分组，不额外加背景 */
+.sec-head { display: flex; align-items: center; gap: var(--sp-3); font-size: var(--fs-md); font-weight: 600; color: var(--text-secondary); margin: var(--sp-6) 0 var(--sp-3); }
+.sec-head::after { content: ''; flex: 1; height: 1px; background: var(--border-subtle); }
 
-.pre-form { background: #131722; border: 1px solid #232a3a; border-radius: 8px; padding: 10px; }
-.pre-field { margin-bottom: 8px; }
-.pre-label { display: block; font-size: 11px; color: #8b98ac; margin-bottom: 4px; }
-.pre-select { width: 100%; background: #0c0e14; border: 1px solid #2a3140; color: #e2e8f0; border-radius: 5px; padding: 6px 8px; font-size: 12px; outline: none; }
-.pre-select:focus { border-color: #2bb8a8; }
-.pre-actions { display: flex; align-items: center; gap: 8px; margin-top: 8px; flex-wrap: wrap; }
-.muted-hint { font-size: 11px; color: #64748b; line-height: 1.55; margin-top: 8px; }
+.pre-form { background: var(--bg-card); border: 1px solid var(--border); border-radius: var(--r-md); padding: var(--sp-5); }
+.pre-field + .pre-field { margin-top: var(--sp-3); }
+.pre-label { display: block; font-size: var(--fs-xs); color: var(--text-tertiary); margin-bottom: var(--sp-1); }
+.pre-actions { display: flex; align-items: center; gap: var(--sp-3); margin-top: var(--sp-4); flex-wrap: wrap; }
+.muted-hint { font-size: var(--fs-xs); color: var(--text-muted); line-height: 1.65; margin-top: var(--sp-3); }
 
 .branch-list { display: flex; flex-direction: column; gap: 2px; }
-.branch-row { display: flex; align-items: center; gap: 7px; padding: 5px 7px; border-radius: 5px; cursor: pointer; font-size: 12px; }
-.branch-row:hover { background: #1a202e; }
-.br-dot { width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; }
-.br-name { color: #d7e0ee; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; flex: 1; }
-.br-head { font-size: 9px; color: #5eead4; border: 1px solid rgba(94, 234, 212, 0.35); border-radius: 3px; padding: 0 3px; flex-shrink: 0; }
-.br-sha { margin-left: auto; color: #64748b; font-size: 11px; flex-shrink: 0; }
-.stash-tag { font-size: 10px; color: #fbbf24; background: rgba(251, 191, 36, 0.1); border-radius: 3px; padding: 1px 5px; flex-shrink: 0; }
+.branch-row { display: flex; align-items: center; gap: var(--sp-3); padding: var(--sp-2) var(--sp-3); border-radius: var(--r-sm); cursor: pointer; font-size: var(--fs-md); transition: background var(--dur) var(--ease); }
+.branch-row:hover { background: var(--bg-card-hover); }
+.br-dot { width: 7px; height: 7px; border-radius: 50%; flex: none; }
+.br-name { color: var(--text-secondary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; flex: 1; }
+.br-head { font-size: 9.5px; color: var(--accent-bright); border: 1px solid rgba(94, 234, 212, 0.35); border-radius: var(--r-xs); padding: 0 4px; flex: none; }
+.br-sha { color: var(--text-muted); font-size: var(--fs-xs); flex: none; }
+.stash-tag { font-size: var(--fs-2xs); color: var(--warn); background: var(--tint-warn); border-radius: var(--r-xs); padding: 1px 5px; flex: none; }
 
-.sel-head { display: flex; align-items: center; gap: 8px; margin-bottom: 12px; }
-.sha-badge { background: rgba(43, 184, 168, 0.15); color: #5eead4; padding: 3px 8px; border-radius: 5px; font-weight: 700; font-size: 13px; }
-.mini-btn { background: #1b2130; border: 1px solid #2d3648; color: #cbd5e1; border-radius: 4px; padding: 4px 10px; font-size: 11.5px; cursor: pointer; }
-.mini-btn:hover:not(:disabled) { border-color: #4b5b7a; background: #232b3d; }
-.mini-btn:disabled { opacity: 0.5; cursor: not-allowed; }
-.primary-mini { border-color: rgba(43, 184, 168, 0.5); color: #5eead4; background: rgba(43, 184, 168, 0.1); }
-.msg-box { font-size: 13px; line-height: 1.55; color: #eef2f7; background: #151924; border: 1px solid #232a3a; border-radius: 7px; padding: 10px; margin-bottom: 8px; word-break: break-word; white-space: pre-wrap; max-height: 140px; overflow-y: auto; }
-.meta-line { font-size: 11.5px; color: #8b98ac; margin-top: 4px; }
-.parents-box { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin-top: 10px; font-size: 11px; }
-.muted-label { color: #64748b; }
-.parent-link { color: #5eead4; cursor: pointer; background: rgba(43,184,168,.08); padding: 2px 6px; border-radius: 4px; }
-.muted-box { font-size: 12px; color: #64748b; line-height: 1.6; padding: 8px 10px; border-radius: 6px; background: rgba(255,255,255,.02); }
-.tip-box { margin-top: 14px; font-size: 11.5px; color: #7dd3c8; background: rgba(43,184,168,.07); border: 1px solid rgba(43,184,168,.18); border-radius: 6px; padding: 8px 10px; line-height: 1.5; }
-.tip-box code { color: #5eead4; font-size: 11px; }
-.diff-scope-group { margin-top: 12px; width: 100%; }
-.seg-btn { flex: 1; background: #171b24; border: 1px solid #2a3140; color: #cbd5e1; font-size: 11.5px; padding: 6px 6px; cursor: pointer; }
-.seg-btn:first-child { border-radius: 6px 0 0 6px; }
-.seg-btn:last-child { border-radius: 0 6px 6px 0; }
+.sel-head { display: flex; align-items: center; gap: var(--sp-3); margin-bottom: var(--sp-5); }
+.sel-title { font-size: var(--fs-lg); font-weight: 600; color: var(--text-primary); }
+.pair-body { min-width: 0; flex: 1; }
+.sha-badge { background: var(--accent-soft); color: var(--accent-bright); padding: 3px var(--sp-3); border-radius: var(--r-sm); font-weight: 700; font-size: var(--fs-xl); }
+.msg-box { font-size: var(--fs-xl); line-height: 1.6; color: var(--text-primary); background: var(--bg-card); border: 1px solid var(--border); border-radius: var(--r-md); padding: var(--sp-4) var(--sp-5); margin-bottom: var(--sp-3); word-break: break-word; white-space: pre-wrap; max-height: 140px; overflow-y: auto; }
+.meta-line { font-size: var(--fs-sm); color: var(--text-tertiary); margin-top: var(--sp-1); }
+.warn-text { color: var(--warn); }
+.parents-box { display: flex; align-items: center; flex-wrap: wrap; gap: var(--sp-2); margin-top: var(--sp-4); font-size: var(--fs-xs); }
+.muted-label { color: var(--text-muted); }
+.parent-link { color: var(--accent-bright); cursor: pointer; background: var(--accent-soft); padding: 2px var(--sp-2); border-radius: var(--r-xs); }
+.parent-link:hover { background: var(--tint-accent-strong); }
+.muted-box { font-size: var(--fs-md); color: var(--text-muted); line-height: 1.65; padding: var(--sp-3) var(--sp-4); border-radius: var(--r-sm); background: rgba(255, 255, 255, 0.02); border: 1px dashed var(--border); }
+.tip-box { margin-top: var(--sp-5); font-size: var(--fs-sm); color: var(--accent-dim); background: var(--tint-accent); border: 1px solid var(--line-accent); border-radius: var(--r-sm); padding: var(--sp-3) var(--sp-4); line-height: 1.6; }
+.tip-box code { font-family: var(--font-mono); color: var(--accent-bright); font-size: var(--fs-xs); }
+
+.seg-group { display: flex; }
+.diff-scope-group { margin-top: var(--sp-5); width: 100%; }
+.seg-btn { flex: 1; border-radius: 0; }
+.seg-btn:first-child { border-radius: var(--r-sm) 0 0 var(--r-sm); }
+.seg-btn:last-child { border-radius: 0 var(--r-sm) var(--r-sm) 0; }
 .seg-btn + .seg-btn { margin-left: -1px; }
-.seg-btn:hover { background: #1d2230; }
-.seg-btn.on { background: rgba(43, 184, 168, 0.16); color: #5eead4; border-color: rgba(43, 184, 168, 0.5); position: relative; z-index: 1; }
-.pair-card { display: flex; align-items: center; gap: 10px; background: #151924; border: 1px solid #283244; border-radius: 8px; padding: 9px 10px; margin-bottom: 8px; }
-.pair-order { width: 22px; height: 22px; border-radius: 50%; background: #0f3d38; color: #5eead4; border: 1px solid #5eead4; display: flex; align-items: center; justify-content: center; font-weight: 700; font-size: 12px; flex-shrink: 0; }
-.pair-sha { font-size: 12.5px; color: #e2e8f0; font-weight: 600; }
-.pair-msg { font-size: 11px; color: #8b98ac; margin-top: 3px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.wt-diff-details { margin-top: 10px; border-top: 1px solid #1f2430; padding-top: 8px; }
-.wt-diff-details > summary { cursor: pointer; font-size: 11.5px; color: #94a3b8; outline: none; user-select: none; }
-.wt-diff-details > summary:hover { color: #cbd5e1; }
-.wt-diff-details[open] > summary { margin-bottom: 8px; color: #cbd5e1; }
+.seg-btn.on { background: var(--accent-soft); color: var(--accent-bright); border-color: var(--accent-border); position: relative; z-index: 1; }
+.pair-card { display: flex; align-items: center; gap: var(--sp-4); background: var(--bg-card); border: 1px solid var(--border); border-radius: var(--r-md); padding: var(--sp-3) var(--sp-4); margin-bottom: var(--sp-3); }
+.pair-order { width: 22px; height: 22px; border-radius: 50%; background: #0f3d38; color: var(--accent-bright); border: 1px solid var(--accent-bright); display: flex; align-items: center; justify-content: center; font-weight: 700; font-size: var(--fs-md); flex: none; }
+.pair-sha { font-size: var(--fs-lg); color: var(--text-primary); font-weight: 600; }
+.pair-msg { font-size: var(--fs-xs); color: var(--text-tertiary); margin-top: 3px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wt-diff-details { margin-top: var(--sp-4); border-top: 1px solid var(--border); padding-top: var(--sp-3); }
+.wt-diff-details > summary { cursor: pointer; font-size: var(--fs-sm); color: var(--text-tertiary); outline: none; user-select: none; }
+.wt-diff-details > summary:hover { color: var(--text-secondary); }
+.wt-diff-details[open] > summary { margin-bottom: var(--sp-3); color: var(--text-secondary); }
 </style>

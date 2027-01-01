@@ -3,7 +3,7 @@
     <div class="fc-head">
       <span class="fc-title">冲突行级归因（哪几行撞车了）</span>
       <div class="fc-spacer"></div>
-      <button class="fc-btn" title="关闭冲突行级归因面板" @click="store.closeFileConflictAttribution()">✕</button>
+      <button class="fc-btn icon-only" title="关闭冲突行级归因面板" aria-label="关闭冲突行级归因" @click="store.closeFileConflictAttribution()"><Icon name="close" :size="13" /></button>
     </div>
 
     <div class="fc-file mono" :title="sides?.file || ''">{{ sides?.file || store.fileConflictError }}</div>
@@ -87,6 +87,7 @@ import { useGraphStore } from '../stores/graph'
 import type { DiffJumpTarget, SideFileDiff } from '../core/types'
 import type { OverlapItem } from '../core/conflict'
 import DiffViewer from './DiffViewer.vue'
+import Icon from './Icon.vue'
 
 const store = useGraphStore()
 
@@ -149,44 +150,41 @@ const sourceDiff = computed(() => {
 </script>
 
 <style scoped>
-.fc-card { background: #181418; border: 1px solid rgba(248, 113, 113, 0.42); border-radius: 8px; padding: 10px; margin-bottom: 12px; }
-.fc-head { display: flex; align-items: center; gap: 6px; margin-bottom: 7px; }
-.fc-title { font-size: 12px; font-weight: 700; color: #fca5a5; }
+.fc-card { background: #181418; border: 1px solid rgba(248, 113, 113, 0.42); border-radius: var(--r-md); padding: var(--sp-4); margin-bottom: var(--sp-5); }
+.fc-head { display: flex; align-items: center; gap: var(--sp-2); margin-bottom: var(--sp-3); }
+.fc-title { font-size: var(--fs-md); font-weight: 700; color: var(--danger-text); }
 .fc-spacer { flex: 1; }
-.fc-file { font-size: 11.5px; color: #e2e8f0; background: rgba(0,0,0,0.26); padding: 5px 7px; border-radius: 5px; word-break: break-all; }
-.fc-loading { font-size: 11.5px; color: #fbbf24; padding: 8px 0; }
-.fc-error { font-size: 11.5px; color: #fca5a5; background: rgba(248, 113, 113, 0.1); border-radius: 5px; padding: 6px 8px; margin-top: 6px; line-height: 1.5; }
-.fc-base-line { font-size: 10.5px; color: #94a3b8; margin-top: 7px; }
-.fc-base-line b { color: #5eead4; }
-.fc-banner { font-size: 11.5px; line-height: 1.6; border-radius: 6px; padding: 7px 9px; margin-top: 8px; border: 1px solid; }
-.fc-banner.conflict-overlap { color: #fecaca; background: rgba(248, 113, 113, 0.1); border-color: rgba(248, 113, 113, 0.28); }
-.fc-banner.only-adjacent { color: #fde68a; background: rgba(251, 191, 36, 0.08); border-color: rgba(251, 191, 36, 0.25); }
-.fc-banner.no-overlap, .fc-banner.no-edits { color: #cbd5e1; background: rgba(255,255,255,0.03); border-color: #2a3140; }
-.fc-banner.degraded { color: #fde68a; background: rgba(251, 191, 36, 0.1); border-color: rgba(251, 191, 36, 0.35); }
-.fc-verdict-note { font-size: 10.5px; color: #94a3b8; line-height: 1.5; margin-top: 5px; }
-.fc-ov-list { display: flex; flex-direction: column; gap: 7px; margin-top: 8px; max-height: 360px; overflow-y: auto; }
-.fc-ov-item { background: rgba(0,0,0,0.25); border: 1px solid rgba(248, 113, 113, 0.25); border-radius: 6px; padding: 7px 8px; }
-.fc-ov-top { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 10.5px; }
-.fc-ov-no { color: #f87171; font-weight: 700; }
-.fc-ov-range { color: #fbbf24; font-weight: 600; }
-.fc-approx { color: #7dd3c8; margin-left: auto; }
-.fc-ov-summary { font-size: 11.5px; color: #e2e8f0; line-height: 1.6; margin-top: 5px; }
-.fc-ov-btns { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
-.fc-btn { background: #1b2130; border: 1px solid #2d3648; color: #cbd5e1; border-radius: 4px; padding: 2px 7px; font-size: 11px; cursor: pointer; }
-.fc-btn:hover:not(:disabled) { border-color: #64748b; }
-.fc-btn:disabled { opacity: 0.45; cursor: not-allowed; }
-.fc-btn.hl-t:hover:not(:disabled) { border-color: #fbbf24; color: #fbbf24; }
-.fc-btn.hl-s:hover:not(:disabled) { border-color: #f87171; color: #fca5a5; }
-.fc-adj-details { margin-top: 8px; font-size: 11px; color: #fbbf24; }
+.fc-file { font-size: var(--fs-sm); color: var(--text-primary); background: rgba(0, 0, 0, 0.26); padding: var(--sp-2) var(--sp-3); border-radius: var(--r-sm); word-break: break-all; }
+.fc-loading { font-size: var(--fs-sm); color: var(--warn); padding: var(--sp-3) 0; }
+.fc-error { font-size: var(--fs-sm); color: var(--danger-text); background: var(--tint-danger); border: 1px solid var(--line-danger); border-radius: var(--r-sm); padding: var(--sp-2) var(--sp-3); margin-top: var(--sp-2); line-height: 1.55; }
+.fc-base-line { font-size: var(--fs-2xs); color: var(--text-tertiary); margin-top: var(--sp-3); }
+.fc-base-line b { color: var(--accent-bright); }
+.fc-banner { font-size: var(--fs-sm); line-height: 1.6; border-radius: var(--r-sm); padding: var(--sp-2) var(--sp-3); margin-top: var(--sp-3); border: 1px solid; }
+.fc-banner.conflict-overlap { color: #fecaca; background: var(--tint-danger); border-color: var(--line-danger); }
+.fc-banner.only-adjacent { color: #fde68a; background: var(--tint-warn); border-color: var(--line-warn); }
+.fc-banner.no-overlap, .fc-banner.no-edits { color: var(--text-secondary); background: rgba(255, 255, 255, 0.03); border-color: var(--border-strong); }
+.fc-banner.degraded { color: #fde68a; background: var(--tint-warn); border-color: var(--line-warn); }
+.fc-verdict-note { font-size: var(--fs-2xs); color: var(--text-tertiary); line-height: 1.55; margin-top: var(--sp-2); }
+.fc-ov-list { display: flex; flex-direction: column; gap: var(--sp-2); margin-top: var(--sp-3); max-height: 360px; overflow-y: auto; }
+.fc-ov-item { background: rgba(0, 0, 0, 0.25); border: 1px solid rgba(248, 113, 113, 0.25); border-radius: var(--r-sm); padding: var(--sp-2) var(--sp-3); }
+.fc-ov-top { display: flex; align-items: center; gap: var(--sp-2); flex-wrap: wrap; font-size: var(--fs-2xs); }
+.fc-ov-no { color: var(--danger); font-weight: 700; }
+.fc-ov-range { color: var(--warn); font-weight: 600; }
+.fc-approx { color: var(--accent-dim); margin-left: auto; }
+.fc-ov-summary { font-size: var(--fs-sm); color: var(--text-primary); line-height: 1.6; margin-top: var(--sp-2); }
+.fc-ov-btns { display: flex; flex-wrap: wrap; gap: var(--sp-2); margin-top: var(--sp-2); }
+.fc-btn.hl-t:hover:not(:disabled) { border-color: var(--warn); color: var(--warn); }
+.fc-btn.hl-s:hover:not(:disabled) { border-color: var(--danger); color: var(--danger-text); }
+.fc-adj-details { margin-top: var(--sp-3); font-size: var(--fs-xs); color: var(--warn); }
 .fc-adj-details summary { cursor: pointer; outline: none; }
-.fc-adj-item { margin-top: 5px; color: #cbd5e1; line-height: 1.55; background: rgba(0,0,0,0.2); padding: 5px 7px; border-radius: 4px; }
-.fc-warn { font-size: 11px; color: #fbbf24; margin-top: 6px; }
-.fc-cols { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 10px; margin-top: 10px; }
-.fc-col { min-width: 0; background: #0d1016; border: 1px solid #232a3a; border-radius: 6px; overflow: hidden; }
-.fc-col-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 6px 8px; font-size: 11px; font-weight: 600; border-bottom: 1px solid #232a3a; }
-.fc-col-head.t { background: rgba(251, 191, 36, 0.09); color: #fbbf24; }
-.fc-col-head.s { background: rgba(248, 113, 113, 0.09); color: #f87171; }
+.fc-adj-item { margin-top: var(--sp-2); color: var(--text-secondary); line-height: 1.6; background: rgba(0, 0, 0, 0.2); padding: var(--sp-2) var(--sp-3); border-radius: var(--r-xs); }
+.fc-warn { font-size: var(--fs-xs); color: var(--warn); margin-top: var(--sp-2); }
+.fc-cols { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: var(--sp-4); margin-top: var(--sp-4); }
+.fc-col { min-width: 0; background: var(--bg-code); border: 1px solid var(--border); border-radius: var(--r-sm); overflow: hidden; }
+.fc-col-head { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-2); padding: var(--sp-2) var(--sp-3); font-size: var(--fs-xs); font-weight: 600; border-bottom: 1px solid var(--border); }
+.fc-col-head.t { background: var(--tint-warn); color: var(--warn); }
+.fc-col-head.s { background: var(--tint-danger); color: var(--danger); }
 .fc-col-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
-.fc-col-stat { flex-shrink: 0; font-size: 10.5px; color: #cbd5e1; }
-.fc-foot-tip { font-size: 10.5px; color: #94a3b8; line-height: 1.55; margin-top: 8px; }
+.fc-col-stat { flex: none; font-size: var(--fs-2xs); color: var(--text-secondary); }
+.fc-foot-tip { font-size: var(--fs-2xs); color: var(--text-tertiary); line-height: 1.6; margin-top: var(--sp-3); }
 </style>

@@ -1,8 +1,263 @@
-* { box-sizing: border-box; }
-html, body, #app { margin: 0; padding: 0; width: 100%; height: 100%; background: #0a0b0d; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; }
-.mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "JetBrains Mono", monospace; }
+/* ==========================================================================
+   CommitOrbit · 星轨 —— 全局样式与设计 token
+   --------------------------------------------------------------------------
+   本文件是全应用唯一的「设计规范来源」：
+   1. :root 变量定义颜色 / 圆角 / 间距 / 字号 / 阴影 / 动效；
+   2. 控件基座（按钮、输入框、卡片、徽标、滚动条、焦点环）用 :where() 零特异性声明，
+      各组件 scoped 样式只需写「变体」，不再各自复制一份几何与配色；
+   3. GraphRenderer 动态创建的 DOM（.orb-*）也在这里统一。
+   组件里请优先使用变量，不要再写裸色值。
+   ========================================================================== */
 
-/* GraphRenderer 动态创建的标签元素使用全局样式（非 scoped） */
+:root {
+  color-scheme: dark;
+
+  /* ── 表面层级：越靠上层越亮 ── */
+  --bg-app: #0a0b0d;        /* 应用底色 */
+  --bg-canvas: #0d0f14;     /* 星轨画布 */
+  --bg-sunken: #0c0e13;     /* 状态条 */
+  --bg-field: #0c0e14;      /* 输入框 / 下拉 */
+  --bg-surface: #101219;    /* 顶栏 / 右侧面板 */
+  --bg-card: #151924;       /* 卡片 */
+  --bg-card-hover: #1a2030;
+  --bg-control: #1b2130;    /* 按钮底色 */
+  --bg-control-hover: #232b3d;
+  --bg-overlay: #14171f;    /* 浮层（下拉面板 / tooltip） */
+  --bg-code: #0d1016;       /* 代码 / diff 正文 */
+
+  /* ── 边界 ── */
+  --border-subtle: #191d26;
+  --border: #232a3a;
+  --border-strong: #2d3648;
+  --border-hover: #4b5b7a;
+
+  /* ── 文本 ── */
+  --text-primary: #f1f5f9;
+  --text-secondary: #cbd5e1;
+  --text-tertiary: #8b98ac;
+  --text-muted: #7d8ba0; /* 提亮：原 #64748b 在卡片底上仅 3.69:1，低于正文 4.5:1 */
+
+  /* ── 品牌与语义色（与画布 PALETTE / REL_COLORS 保持一致） ── */
+  --accent: #2bb8a8;
+  --accent-bright: #5eead4;
+  --accent-soft: rgba(43, 184, 168, 0.12);
+  --accent-border: rgba(43, 184, 168, 0.5);
+  --success: #34d399;
+  --warn: #fbbf24;
+  --danger: #f87171;
+  --info: #93b4f5;
+  /* 语义文字色：比主色更浅，用于提示条/徽标里的正文，保证深色底上的可读性 */
+  --danger-text: #fca5a5;
+  --success-text: #6ee7b7;
+  --accent-dim: #7dd3c8;
+  --diff-add: #4ade80;
+  /* 画布泳道色（与 core/layout.ts 的 PALETTE 保持一致） */
+  --lane-main: #2bb8a8;
+  --lane-alt: #6b8fd6;
+
+  /* ── 语义色淡底与描边（卡片底色 / 提示条 / 徽标统一取这里，不要再写裸 rgba） ── */
+  --tint-accent: rgba(43, 184, 168, 0.12);
+  --tint-accent-strong: rgba(43, 184, 168, 0.2);
+  --tint-success: rgba(52, 211, 153, 0.1);
+  --tint-warn: rgba(251, 191, 36, 0.1);
+  --tint-danger: rgba(248, 113, 113, 0.1);
+  --tint-info: rgba(107, 143, 214, 0.16);
+  --line-accent: rgba(43, 184, 168, 0.22);
+  --line-success: rgba(52, 211, 153, 0.28);
+  --line-warn: rgba(251, 191, 36, 0.3);
+  --line-danger: rgba(248, 113, 113, 0.3);
+
+  /* ── 圆角：控件 6 / 卡片 8 / 浮层 10 ── */
+  --r-xs: 4px;
+  --r-sm: 6px;
+  --r-md: 8px;
+  --r-lg: 10px;
+  --r-pill: 999px;
+
+  /* ── 间距 ── */
+  --sp-1: 4px;
+  --sp-2: 6px;
+  --sp-3: 8px;
+  --sp-4: 10px;
+  --sp-5: 12px;
+  --sp-6: 16px;
+
+  /* ── 字号（中文界面偏小字号，靠层级与颜色区分主次） ── */
+  --fs-2xs: 10.5px;
+  --fs-xs: 11px;
+  --fs-sm: 11.5px;
+  --fs-md: 12px;
+  --fs-lg: 12.5px;
+  --fs-xl: 13px;
+  --fs-2xl: 15px;
+
+  /* ── 控件高度：两级密度 ── */
+  --h-control: 28px;   /* 顶栏 / 浮层 */
+  --h-compact: 24px;   /* 面板内 */
+
+  /* ── 阴影：只给真正浮起来的层 ── */
+  --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.35);
+  --shadow-pop: 0 14px 36px rgba(0, 0, 0, 0.55);
+
+  /* ── 焦点与动效 ── */
+  --ring: 0 0 0 2px rgba(94, 234, 212, 0.38);
+  --ease: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --dur: 120ms;
+
+  /* ── 滚动条 ── */
+  --scrollbar-thumb: #2a3140;
+  --scrollbar-thumb-hover: #3c465a;
+
+  --font-sans: "Segoe UI Variable Text", "Segoe UI", -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif;
+  --font-mono: ui-monospace, "Cascadia Mono", "SFMono-Regular", Menlo, Consolas, "JetBrains Mono", monospace;
+}
+
+* { box-sizing: border-box; }
+
+html, body, #app {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  background: var(--bg-app);
+  color: var(--text-secondary);
+  font-family: var(--font-sans);
+  font-size: var(--fs-md);
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+.mono {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+/* 数字纵向对齐（统计卡、计数、图例读数） */
+.sc-val, .dc-num, .hud-item, .undo-count, .br-sha, .bp-bsha { font-variant-numeric: tabular-nums; }
+
+/* ── 深色滚动条（WebView2 / Chromium）── */
+::-webkit-scrollbar { width: 10px; height: 10px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb {
+  background: var(--scrollbar-thumb);
+  border: 2px solid transparent;
+  border-radius: var(--r-pill);
+  background-clip: padding-box;
+}
+::-webkit-scrollbar-thumb:hover { background: var(--scrollbar-thumb-hover); background-clip: padding-box; }
+::-webkit-scrollbar-corner { background: transparent; }
+
+/* ── 键盘焦点：所有可交互控件统一可见环 ── */
+:where(button, a, summary, input, select, textarea, [tabindex]):focus-visible {
+  outline: none;
+  box-shadow: var(--ring);
+}
+
+/* ==========================================================================
+   控件基座（:where 零特异性 —— 组件 scoped 变体可直接覆盖）
+   ========================================================================== */
+
+/* 按钮：统一的配色 / 边框 / 圆角 / 过渡 / 禁用态 */
+:where(.tb-btn, .mini-btn, .bp-btn, .cw-btn, .cw-mini, .pc-btn, .dc-btn, .fc-btn, .dv-mini, .seg-btn, .pill-btn) {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--sp-2);
+  font-family: inherit;
+  line-height: 1;
+  white-space: nowrap;
+  color: var(--text-secondary);
+  background: var(--bg-control);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-sm);
+  cursor: pointer;
+  transition: background var(--dur) var(--ease), border-color var(--dur) var(--ease), color var(--dur) var(--ease);
+}
+:where(.tb-btn, .mini-btn, .bp-btn, .cw-btn, .cw-mini, .pc-btn, .dc-btn, .fc-btn, .dv-mini, .seg-btn, .pill-btn):hover:not(:disabled) {
+  background: var(--bg-control-hover);
+  border-color: var(--border-hover);
+}
+:where(.tb-btn, .mini-btn, .bp-btn, .cw-btn, .cw-mini, .pc-btn, .dc-btn, .fc-btn, .dv-mini, .seg-btn, .pill-btn):disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+/* 密度：顶栏 / 浮层用 28px，面板内用 24px */
+:where(.tb-btn, .pill-btn) { height: var(--h-control); padding: 0 var(--sp-5); font-size: var(--fs-md); }
+:where(.mini-btn, .bp-btn, .cw-btn, .cw-mini, .pc-btn, .dc-btn, .fc-btn, .dv-mini, .seg-btn) { height: var(--h-compact); padding: 0 var(--sp-4); font-size: var(--fs-sm); }
+/* 纯图标按钮：正方形命中区，图标光学居中 */
+:where(.tb-btn, .mini-btn, .bp-btn, .cw-btn, .cw-mini, .pc-btn, .dc-btn, .fc-btn, .dv-mini).icon-only { width: var(--h-compact); padding: 0; }
+
+/* 主操作：全应用只有「当前这一条路径」用青色实心感 */
+:where(.tb-btn.accent, .tb-btn.primary, .mini-btn.primary-mini, .bp-btn.primary, .cw-btn.cw-commit-btn) {
+  color: var(--accent-bright);
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  font-weight: 600;
+}
+:where(.tb-btn.accent, .tb-btn.primary, .mini-btn.primary-mini, .bp-btn.primary, .cw-btn.cw-commit-btn):hover:not(:disabled) {
+  background: rgba(43, 184, 168, 0.2);
+  border-color: var(--accent);
+}
+/* 开关型「已开启」态（监听中、已加宽）：只有描边与文字变色，不与主操作抢填充 */
+:where(.tb-btn.on) {
+  color: var(--accent-bright);
+  background: transparent;
+  border-color: var(--accent-border);
+}
+:where(.tb-btn.on):hover:not(:disabled) { background: var(--accent-soft); }
+
+/* 输入框 / 下拉 / 文本域 */
+:where(.repo-input, .pre-select, .bp-input, .cw-subject, .cw-msg) {
+  width: 100%;
+  font-family: inherit;
+  font-size: var(--fs-md);
+  color: var(--text-primary);
+  background: var(--bg-field);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-sm);
+  outline: none;
+  transition: border-color var(--dur) var(--ease), box-shadow var(--dur) var(--ease);
+}
+:where(.repo-input, .pre-select, .bp-input, .cw-subject) { height: var(--h-control); padding: 0 var(--sp-3); }
+:where(.repo-input, .pre-select, .bp-input, .cw-subject, .cw-msg):focus {
+  border-color: var(--accent);
+  box-shadow: var(--ring);
+}
+:where(.repo-input, .pre-select, .bp-input, .cw-subject, .cw-msg)::placeholder { color: var(--text-muted); }
+:where(.repo-input, .pre-select, .bp-input, .cw-subject, .cw-msg):disabled { opacity: 0.55; cursor: not-allowed; }
+:where(.pre-select) {
+  appearance: none;
+  padding-right: 26px;
+  cursor: pointer;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%238b98ac' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6 9l6 6 6-6'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 8px center;
+}
+
+/* 复选框 */
+input[type='checkbox'] { accent-color: var(--accent); cursor: pointer; }
+input[type='checkbox']:disabled { cursor: not-allowed; }
+
+/* 图标：与文字同色继承，尺寸由使用处决定 */
+.co-icon { flex: none; display: block; }
+
+/* 极少量布局工具类（避免在模板里写 style="margin-top:…"） */
+.mt-4 { margin-top: var(--sp-4); }
+
+/* 尊重系统的「减少动态效果」设置 */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+/* ==========================================================================
+   GraphRenderer 动态创建的 DOM（标签池 / 关系弧 tooltip）
+   ========================================================================== */
 .orb-label {
   position: absolute;
   left: 0;
@@ -15,8 +270,8 @@ html, body, #app { margin: 0; padding: 0; width: 100%; height: 100%; background:
   contain: layout style;
 }
 .orb-label-refs {
-  font-family: ui-monospace, Menlo, Consolas, monospace;
-  font-size: 10.5px;
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
   font-weight: 600;
   line-height: 1.35;
   white-space: nowrap;
@@ -24,7 +279,7 @@ html, body, #app { margin: 0; padding: 0; width: 100%; height: 100%; background:
   text-overflow: ellipsis;
 }
 .orb-label-msg {
-  font-size: 11.5px;
+  font-size: var(--fs-sm);
   color: rgba(203, 213, 225, 0.72);
   line-height: 1.3;
   white-space: nowrap;
@@ -33,35 +288,34 @@ html, body, #app { margin: 0; padding: 0; width: 100%; height: 100%; background:
   margin-top: 1px;
 }
 .orb-label-meta {
-  font-family: ui-monospace, Menlo, Consolas, monospace;
+  font-family: var(--font-mono);
   font-size: 9.5px;
-  color: rgba(100, 116, 139, 0.65);
+  color: rgba(100, 116, 139, 0.7);
   margin-top: 1px;
 }
 
-/* 关系弧徽章 hover 浮层（GraphRenderer 直接控制，不走 Vue 模板重渲染） */
 .orb-link-tip {
   position: absolute;
   z-index: 30;
   pointer-events: none;
   max-width: 360px;
-  background: #11141b;
-  border: 1px solid #2d3648;
-  border-radius: 8px;
-  padding: 9px 11px;
-  color: #dbe3ee;
-  font-size: 11.5px;
-  line-height: 1.5;
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.4);
+  background: var(--bg-overlay);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-md);
+  padding: var(--sp-3) var(--sp-4);
+  color: var(--text-secondary);
+  font-size: var(--fs-sm);
+  line-height: 1.55;
+  box-shadow: var(--shadow-pop);
 }
-.orb-tip-title { font-weight: 700; color: #f2f3f5; font-size: 12px; }
-.orb-tip-sub { color: #9ca1ac; font-size: 11px; margin-top: 3px; }
+.orb-tip-title { font-weight: 700; color: var(--text-primary); font-size: var(--fs-md); }
+.orb-tip-sub { color: var(--text-tertiary); font-size: var(--fs-xs); margin-top: 3px; }
 .orb-tip-files {
   margin-top: 7px;
   padding-top: 6px;
-  border-top: 1px solid #24252b;
-  font-size: 11px;
+  border-top: 1px solid var(--border);
+  font-size: var(--fs-xs);
   color: #fca5a5;
 }
 .orb-tip-file { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 336px; }
-.orb-tip-more { color: #9ca1ac; margin-top: 4px; font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; }
+.orb-tip-more { color: var(--text-tertiary); margin-top: 4px; font-family: var(--font-sans); }

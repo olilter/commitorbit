@@ -5,7 +5,7 @@
         <button class="bp-tab" :class="{ on: tab === 'branch' }" @click="tab = 'branch'">本地分支</button>
         <button class="bp-tab" :class="{ on: tab === 'tag' }" @click="tab = 'tag'">标签 / 游离检出</button>
       </div>
-      <button class="bp-close" title="关闭面板" @click="emit('close')">✕</button>
+      <button class="bp-close" title="关闭面板" aria-label="关闭面板" @click="emit('close')"><Icon name="close" :size="14" /></button>
     </div>
 
     <div v-if="!store.repoInfo?.headBranch" class="bp-detached-tip">
@@ -33,7 +33,7 @@
         <div v-if="!filteredBranches.length" class="bp-empty">没有匹配的本地分支</div>
       </div>
 
-      <div class="bp-section">+ 新建分支</div>
+      <div class="bp-section"><Icon name="plus" :size="13" />新建分支</div>
       <label class="bp-label">分支名</label>
       <input
         v-model="branchName"
@@ -57,7 +57,7 @@
 
     <!-- 标签 / 游离检出页 -->
     <div v-else class="bp-body">
-      <div class="bp-section">+ 新建标签</div>
+      <div class="bp-section"><Icon name="plus" :size="13" />新建标签</div>
       <label class="bp-label">标签名</label>
       <input v-model="tagName" class="bp-input mono" placeholder="例如 v0.3.0" />
       <label class="bp-label">目标提交（SHA / 分支名，默认选中提交或 HEAD）</label>
@@ -70,7 +70,7 @@
         </button>
       </div>
 
-      <div class="bp-section">按标签 / 提交游离检出</div>
+      <div class="bp-section"><Icon name="tag" :size="13" />按标签 / 提交游离检出</div>
       <label class="bp-label">标签名或提交 SHA</label>
       <input v-model="detachTarget" class="bp-input mono" placeholder="例如 v0.1.0 或提交 SHA" />
       <div class="bp-actions">
@@ -91,6 +91,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue'
 import type { RefInfo } from '../core/types'
+import Icon from './Icon.vue'
 import { useGraphStore } from '../stores/graph'
 
 const props = defineProps<{
@@ -190,44 +191,41 @@ watch(
   position: absolute;
   top: calc(100% + 6px);
   left: 0;
-  width: 370px;
+  width: 372px;
   max-width: calc(100vw - 32px);
-  background: #14171f;
-  border: 1px solid #2d3648;
-  border-radius: 10px;
-  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.55);
+  background: var(--bg-overlay);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-lg);
+  box-shadow: var(--shadow-pop);
   z-index: 80;
-  padding: 12px;
-  color: #dbe3ee;
+  padding: var(--sp-5);
+  color: var(--text-secondary);
 }
-.bp-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; }
-.bp-tabs { display: flex; gap: 4px; }
-.bp-tab { background: none; border: none; border-bottom: 2px solid transparent; color: #94a3b8; font-size: 12.5px; font-weight: 600; padding: 4px 8px 6px; cursor: pointer; }
-.bp-tab.on { color: #5eead4; border-bottom-color: #2bb8a8; }
-.bp-close { background: none; border: none; color: #94a3b8; cursor: pointer; font-size: 13px; padding: 2px 4px; }
-.bp-close:hover { color: #f1f5f9; }
-.bp-detached-tip { font-size: 11px; color: #fbbf24; background: rgba(251, 191, 36, 0.08); border: 1px solid rgba(251, 191, 36, 0.28); border-radius: 6px; padding: 6px 8px; margin-bottom: 8px; line-height: 1.5; }
+.bp-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: var(--sp-4); }
+.bp-tabs { display: flex; gap: var(--sp-1); }
+.bp-tab { background: none; border: none; border-bottom: 2px solid transparent; color: var(--text-tertiary); font-size: var(--fs-lg); font-weight: 600; padding: var(--sp-1) var(--sp-3) var(--sp-2); cursor: pointer; transition: color var(--dur) var(--ease), border-color var(--dur) var(--ease); }
+.bp-tab:hover { color: var(--text-secondary); }
+.bp-tab.on { color: var(--accent-bright); border-bottom-color: var(--accent); }
+.bp-close { display: inline-flex; align-items: center; justify-content: center; width: 24px; height: 24px; background: none; border: none; border-radius: var(--r-xs); color: var(--text-tertiary); cursor: pointer; }
+.bp-close:hover { color: var(--text-primary); background: rgba(255, 255, 255, 0.06); }
+.bp-detached-tip { font-size: var(--fs-xs); color: var(--warn); background: var(--tint-warn); border: 1px solid var(--line-warn); border-radius: var(--r-sm); padding: var(--sp-2) var(--sp-3); margin-bottom: var(--sp-3); line-height: 1.55; }
 .bp-body { display: flex; flex-direction: column; }
-.bp-input { background: #0c0e14; border: 1px solid #2a3140; color: #e2e8f0; border-radius: 5px; padding: 6px 8px; font-size: 12px; outline: none; margin-bottom: 6px; width: 100%; }
-.bp-input:focus { border-color: #2bb8a8; }
-.bp-branch-list { max-height: 200px; overflow-y: auto; display: flex; flex-direction: column; gap: 2px; border: 1px solid #222836; border-radius: 6px; padding: 4px; background: #0f1219; margin-bottom: 4px; }
-.bp-branch-row { display: flex; align-items: center; gap: 8px; padding: 5px 7px; border-radius: 4px; cursor: pointer; font-size: 12px; }
-.bp-branch-row:hover { background: #1b2230; }
-.bp-branch-row.current { background: rgba(43, 184, 168, 0.09); cursor: default; }
-.bp-bname { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #e2e8f0; }
-.bp-head-tag { font-size: 10px; color: #5eead4; border: 1px solid rgba(94, 234, 212, 0.4); border-radius: 3px; padding: 0 4px; }
-.bp-switch-hint { font-size: 10.5px; color: #5eead4; opacity: 0.85; }
-.bp-bsha { font-size: 10.5px; color: #64748b; }
-.bp-empty { font-size: 11.5px; color: #64748b; padding: 10px; text-align: center; }
-.bp-section { font-size: 12px; font-weight: 600; color: #cbd5e1; margin: 10px 0 6px; }
-.bp-label { font-size: 11px; color: #8b98ac; margin: 2px 0 4px; }
-.bp-check { display: flex; align-items: center; gap: 6px; font-size: 12px; color: #cbd5e1; margin: 4px 0 2px; cursor: pointer; }
-.bp-actions { display: flex; gap: 8px; margin-top: 8px; }
-.bp-btn { background: #1b2130; border: 1px solid #2d3648; color: #cbd5e1; border-radius: 5px; padding: 6px 12px; font-size: 12px; cursor: pointer; }
-.bp-btn:hover:not(:disabled) { border-color: #4b5b7a; background: #232b3d; }
-.bp-btn:disabled { opacity: 0.5; cursor: not-allowed; }
-.bp-btn.primary { border-color: rgba(43, 184, 168, 0.5); color: #5eead4; background: rgba(43, 184, 168, 0.12); font-weight: 600; }
-.bp-hint { font-size: 11px; color: #64748b; line-height: 1.55; margin-top: 8px; }
-.bp-err { margin-top: 10px; font-size: 11.5px; color: #fca5a5; background: rgba(248, 113, 113, 0.1); border: 1px solid rgba(248, 113, 113, 0.3); border-radius: 6px; padding: 8px; white-space: pre-wrap; word-break: break-word; line-height: 1.55; max-height: 160px; overflow-y: auto; }
-.bp-ok { margin-top: 10px; font-size: 11.5px; color: #5eead4; background: rgba(43, 184, 168, 0.09); border: 1px solid rgba(43, 184, 168, 0.25); border-radius: 6px; padding: 7px 8px; line-height: 1.5; }
+.bp-input { margin-bottom: var(--sp-2); }
+.bp-branch-list { max-height: 200px; overflow-y: auto; display: flex; flex-direction: column; gap: 2px; border: 1px solid var(--border); border-radius: var(--r-sm); padding: var(--sp-1); background: var(--bg-field); margin-bottom: var(--sp-1); }
+.bp-branch-row { display: flex; align-items: center; gap: var(--sp-3); padding: var(--sp-2) var(--sp-3); border-radius: var(--r-xs); cursor: pointer; font-size: var(--fs-md); transition: background var(--dur) var(--ease); }
+.bp-branch-row:hover { background: var(--bg-card-hover); }
+.bp-branch-row.current { background: var(--tint-accent); cursor: default; }
+.bp-bname { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-primary); }
+.bp-head-tag { font-size: var(--fs-2xs); color: var(--accent-bright); border: 1px solid rgba(94, 234, 212, 0.4); border-radius: var(--r-xs); padding: 0 4px; }
+.bp-switch-hint { font-size: var(--fs-2xs); color: var(--accent-bright); opacity: 0.85; }
+.bp-bsha { font-size: var(--fs-2xs); color: var(--text-muted); }
+.bp-empty { font-size: var(--fs-sm); color: var(--text-muted); padding: var(--sp-4); text-align: center; }
+.bp-section { display: flex; align-items: center; gap: var(--sp-2); font-size: var(--fs-md); font-weight: 600; color: var(--text-secondary); margin: var(--sp-5) 0 var(--sp-2); }
+.bp-section .co-icon { color: var(--accent-bright); }
+.bp-label { font-size: var(--fs-xs); color: var(--text-tertiary); margin: var(--sp-2) 0 var(--sp-1); }
+.bp-check { display: flex; align-items: center; gap: var(--sp-2); font-size: var(--fs-md); color: var(--text-secondary); margin: var(--sp-3) 0 var(--sp-1); cursor: pointer; }
+.bp-actions { display: flex; gap: var(--sp-3); margin-top: var(--sp-3); }
+.bp-hint { font-size: var(--fs-xs); color: var(--text-muted); line-height: 1.6; margin-top: var(--sp-3); }
+.bp-err { margin-top: var(--sp-4); font-size: var(--fs-sm); color: var(--danger-text); background: var(--tint-danger); border: 1px solid var(--line-danger); border-radius: var(--r-sm); padding: var(--sp-3); white-space: pre-wrap; word-break: break-word; line-height: 1.6; max-height: 160px; overflow-y: auto; }
+.bp-ok { margin-top: var(--sp-4); font-size: var(--fs-sm); color: var(--accent-bright); background: var(--tint-accent); border: 1px solid var(--line-accent); border-radius: var(--r-sm); padding: var(--sp-3); line-height: 1.55; }
 </style>

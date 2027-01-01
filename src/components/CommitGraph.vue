@@ -2,24 +2,9 @@
   <div class="cg-wrap">
     <div ref="stageRef" class="cg-stage" tabindex="0"></div>
 
-    <!-- 悬浮性能 HUD -->
-    <div class="cg-hud mono">
-      <span class="hud-item"><i class="dot" :style="{ background: hud.idle ? '#64748b' : fpsColor }"></i>{{ hud.idle ? '空闲（无重绘）' : `${hud.fps} FPS` }}</span>
-      <span class="hud-sep">·</span>
-      <span>最近活动绘制 {{ hud.drawMs }}ms</span>
-      <span class="hud-sep">·</span>
-      <span>可见节点 {{ hud.visibleNodes.toLocaleString() }} / {{ store.totalLoaded.toLocaleString() }}</span>
-      <span class="hud-sep">·</span>
-      <span>标签 {{ hud.labelCount }}</span>
-      <span class="hud-sep">·</span>
-      <span>缩放 {{ Math.round(hud.scale * 100) }}%</span>
-      <span v-if="store.metrics.layoutMs" class="hud-sep">·</span>
-      <span v-if="store.metrics.layoutMs" class="hud-accent">布局 {{ store.metrics.layoutMs }}ms</span>
-    </div>
-
     <div v-if="!store.repoInfo && !store.loading" class="cg-empty-hint">
       <div class="cg-empty-title">尚未打开本地仓库</div>
-      <div class="cg-empty-sub">在上方输入 Git 仓库路径并点击「打开仓库」（或「浏览…」选择目录）即可查看真实提交星轨</div>
+      <div class="cg-empty-sub">在上方输入 Git 仓库路径并点击「打开仓库」（或「浏览」选择目录）即可查看真实提交星轨</div>
     </div>
 
     <!-- 自动翻页 / 加载按钮 -->
@@ -29,17 +14,36 @@
       </button>
     </div>
 
-    <div class="cg-legend">
-      <span><i class="lg" style="background:#2bb8a8"></i>主线 / 开放</span>
-      <span v-if="store.mode === 'local'"><i class="lg" style="background:#34d399"></i>可干净合并</span>
-      <span><i class="lg" style="background:#fbbf24"></i>评审 / 标签</span>
-      <span><i class="lg" style="background:#f87171"></i>冲突预警</span>
-      <span v-if="store.mode === 'local' && store.worktree?.hasChanges"><i class="lg-ring"></i>虚线环=未提交</span>
-      <span v-if="store.highlightMeta"><i class="lg-ring" style="border-color:#f87171"></i>源侧冲突来源</span>
-      <span v-if="store.highlightMeta"><i class="lg-ring" style="border-color:#fbbf24"></i>目标侧冲突来源</span>
-      <span v-if="store.divergence?.mergeBaseSha"><i class="lg-ring" style="border-color:#2bb8a8"></i>A 侧独有链路</span>
-      <span v-if="store.divergence?.mergeBaseSha"><i class="lg-ring" style="border-color:#fbbf24"></i>B 侧独有链路</span>
-      <span v-if="store.divergence?.mergeBaseSha"><i class="lg-ring" style="border-color:#f8fafc"></i>共同祖先</span>
+    <!-- 底部读数条：HUD 与图例放进同一个 flex 容器，窄窗口下换行而不是互相遮挡 -->
+    <div class="cg-bottombar">
+      <div class="cg-hud mono">
+        <span class="hud-item"><i class="dot" :style="{ background: hud.idle ? 'var(--text-muted)' : fpsColor }"></i>{{ hud.idle ? '空闲（无重绘）' : `${hud.fps} FPS` }}</span>
+        <span class="hud-sep">·</span>
+        <span>绘制 {{ hud.drawMs }}ms</span>
+        <span class="hud-sep">·</span>
+        <span>可见节点 {{ hud.visibleNodes.toLocaleString() }} / {{ store.totalLoaded.toLocaleString() }}</span>
+        <span class="hud-sep hud-extra">·</span>
+        <span class="hud-extra">标签 {{ hud.labelCount }}</span>
+        <span class="hud-sep">·</span>
+        <span>缩放 {{ Math.round(hud.scale * 100) }}%</span>
+        <template v-if="store.metrics.layoutMs">
+          <span class="hud-sep">·</span>
+          <span class="hud-accent">布局 {{ store.metrics.layoutMs }}ms</span>
+        </template>
+      </div>
+
+      <div class="cg-legend">
+        <span><i class="lg" style="background:#2bb8a8"></i>主线 / 开放</span>
+        <span v-if="store.mode === 'local'"><i class="lg" style="background:#34d399"></i>可干净合并</span>
+        <span><i class="lg" style="background:#fbbf24"></i>评审 / 标签</span>
+        <span><i class="lg" style="background:#f87171"></i>冲突预警</span>
+        <span v-if="store.mode === 'local' && store.worktree?.hasChanges"><i class="lg-ring"></i>虚线环=未提交</span>
+        <span v-if="store.highlightMeta"><i class="lg-ring" style="border-color:#f87171"></i>源侧冲突来源</span>
+        <span v-if="store.highlightMeta"><i class="lg-ring" style="border-color:#fbbf24"></i>目标侧冲突来源</span>
+        <span v-if="store.divergence?.mergeBaseSha"><i class="lg-ring" style="border-color:#2bb8a8"></i>A 侧独有链路</span>
+        <span v-if="store.divergence?.mergeBaseSha"><i class="lg-ring" style="border-color:#fbbf24"></i>B 侧独有链路</span>
+        <span v-if="store.divergence?.mergeBaseSha"><i class="lg-ring" style="border-color:#f8fafc"></i>共同祖先</span>
+      </div>
     </div>
   </div>
 </template>
@@ -57,7 +61,7 @@ const hud = reactive<RenderStats>({
   fps: 60, drawMs: 0, visibleNodes: 0, visibleEdges: 0, labelCount: 0, scale: 1, idle: false
 })
 
-const fpsColor = computed(() => (hud.fps >= 50 ? '#2bb8a8' : hud.fps >= 30 ? '#fbbf24' : '#f87171'))
+const fpsColor = computed(() => (hud.fps >= 50 ? 'var(--accent)' : hud.fps >= 30 ? 'var(--warn)' : 'var(--danger)'))
 
 let autoTimer: number | undefined
 
@@ -147,7 +151,7 @@ onBeforeUnmount(() => {
   min-width: 0;
   height: 100%;
   overflow: hidden;
-  background: #0d0f14;
+  background: var(--bg-canvas);
 }
 .cg-stage {
   position: absolute;
@@ -157,25 +161,42 @@ onBeforeUnmount(() => {
   touch-action: none;
   outline: none;
 }
-.cg-hud {
+.cg-stage:active { cursor: grabbing; }
+
+/* 底部读数条：两个胶囊放进同一 flex 行，放不下就换行，绝不互相覆盖 */
+.cg-bottombar {
   position: absolute;
-  left: 14px;
-  bottom: 14px;
+  left: var(--sp-4);
+  right: var(--sp-4);
+  bottom: var(--sp-4);
   display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 7px 12px;
-  border-radius: 8px;
-  background: rgba(17, 20, 27, 0.86);
-  border: 1px solid #232834;
-  font-size: 11.5px;
-  color: #aab4c4;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: var(--sp-3);
+  flex-wrap: wrap;
   pointer-events: none;
 }
-.hud-item { display: inline-flex; align-items: center; gap: 6px; font-weight: 600; color: #e5edf6; }
+.cg-hud,
+.cg-legend {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+  padding: 6px var(--sp-4);
+  border-radius: var(--r-md);
+  background: rgba(17, 20, 27, 0.88);
+  border: 1px solid var(--border);
+  font-size: var(--fs-sm);
+  color: var(--text-tertiary);
+  min-width: 0;
+}
+.cg-hud { flex: 0 1 auto; overflow: hidden; white-space: nowrap; }
+.cg-legend { flex: 0 1 auto; flex-wrap: wrap; row-gap: var(--sp-1); font-size: var(--fs-xs); }
+.hud-item { display: inline-flex; align-items: center; gap: var(--sp-2); font-weight: 600; color: var(--text-secondary); }
 .hud-sep { color: #3a4356; }
-.hud-accent { color: #5eead4; }
-.dot { width: 7px; height: 7px; border-radius: 50%; display: inline-block; }
+.hud-accent { color: var(--accent-bright); }
+.dot { width: 7px; height: 7px; border-radius: 50%; display: inline-block; flex: none; }
+@media (max-width: 1200px) { .hud-extra { display: none; } }
+
 .cg-empty-hint {
   position: absolute;
   top: 42%;
@@ -184,43 +205,26 @@ onBeforeUnmount(() => {
   text-align: center;
   pointer-events: none;
   user-select: none;
+  max-width: 420px;
 }
-.cg-empty-title { font-size: 15px; font-weight: 600; color: #cbd5e1; margin-bottom: 8px; }
-.cg-empty-sub { font-size: 12px; color: #7d889b; }
+.cg-empty-title { font-size: var(--fs-2xl); font-weight: 600; color: var(--text-secondary); margin-bottom: var(--sp-3); }
+.cg-empty-sub { font-size: var(--fs-md); color: var(--text-tertiary); line-height: 1.65; }
 .cg-more {
   position: absolute;
-  top: 14px;
+  top: var(--sp-4);
   left: 50%;
   transform: translateX(-50%);
 }
 .pill-btn {
+  border-radius: var(--r-pill);
+  color: var(--accent-bright);
   background: rgba(17, 20, 27, 0.9);
-  color: #5eead4;
-  border: 1px solid rgba(43, 184, 168, 0.45);
-  border-radius: 999px;
-  padding: 6px 16px;
-  font-size: 12px;
-  cursor: pointer;
+  border-color: var(--accent-border);
 }
-.pill-btn:hover { background: rgba(43, 184, 168, 0.14); }
-.cg-legend {
-  position: absolute;
-  right: 14px;
-  bottom: 14px;
-  display: flex;
-  gap: 12px;
-  flex-wrap: wrap;
-  font-size: 11px;
-  color: #8e9bb0;
-  background: rgba(17, 20, 27, 0.85);
-  padding: 7px 12px;
-  border-radius: 8px;
-  border: 1px solid #232834;
-  pointer-events: none;
-}
-.lg { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 5px; }
+.pill-btn:hover:not(:disabled) { background: var(--tint-accent); }
+.lg { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 5px; flex: none; }
 .lg-ring {
   display: inline-block; width: 8px; height: 8px; border-radius: 50%;
-  border: 1.5px dashed #5eead4; margin-right: 5px; vertical-align: middle;
+  border: 1.5px dashed var(--accent-bright); margin-right: 5px; vertical-align: middle; flex: none;
 }
 </style>
